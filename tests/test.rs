@@ -226,6 +226,218 @@ async fn test_reopen_allocates_docids_after_persisted_deletions() {
 }
 
 #[tokio::test]
+async fn test_reopen_docid_high_watermark_with_uneven_shards() {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let index_path = std::path::PathBuf::from(format!(
+        "/cache/tmp/seekstorm-reopen-multishard-{}-{nonce}",
+        std::process::id()
+    ));
+    let schema: Vec<seekstorm::index::SchemaField> = serde_json::from_str(
+        r#"[{"field":"text","field_type":"Text","store":true,"index_lexical":true,"longest":true}]"#,
+    ).unwrap();
+    let meta = IndexMetaObject {
+        id: 0,
+        name: "reopen-multishard-docid-regression".into(),
+        lexical_similarity: LexicalSimilarity::Bm25f,
+        tokenizer: TokenizerType::UnicodeAlphanumeric,
+        stemmer: StemmerType::None,
+        stop_words: StopwordType::None,
+        frequent_words: FrequentwordType::None,
+        ngram_indexing: NgramSet::SingleTerm as u8,
+        document_compression: DocumentCompression::None,
+        access_type: AccessType::Mmap,
+        spelling_correction: None,
+        query_completion: None,
+        clustering: Clustering::None,
+        inference: Inference::None,
+    };
+    let index = create_index(&index_path, meta, &schema, &Vec::new(), 11, true, None)
+        .await
+        .unwrap();
+    for text in [
+        "amber alpha",
+        "birch beta",
+        "cobalt gamma",
+        "dune delta",
+        "ember epsilon",
+    ] {
+        let mut document = serde_json::Map::new();
+        document.insert("text".into(), serde_json::Value::String(text.into()));
+        index
+            .index_document(document.into_iter().collect(), FileType::None)
+            .await;
+    }
+    wait_for_pending_indexing(&index).await;
+    index.commit().await;
+    let original = index
+        .get_iterator(None, 0, 20, false, true, vec!["text".into()])
+        .await;
+    let original_ids = original
+        .results
+        .iter()
+        .map(|item| item.doc_id)
+        .collect::<Vec<_>>();
+    assert_eq!(original_ids, vec![0, 1, 2, 3, 4]);
+    index.delete_document(4).await;
+    index.commit().await;
+    assert!(
+        index
+            .get_iterator(None, 0, 20, false, false, Vec::new())
+            .await
+            .results
+            .iter()
+            .all(|item| item.doc_id != 4)
+    );
+    index.close().await;
+
+    let reopened = open_index(&index_path).await.unwrap();
+    assert_eq!(reopened.read().await.current_doc_count().await, 4);
+    let mut document = serde_json::Map::new();
+    document.insert(
+        "text".into(),
+        serde_json::Value::String("frost zeta".into()),
+    );
+    reopened
+        .index_document(document.into_iter().collect(), FileType::None)
+        .await;
+    wait_for_pending_indexing(&reopened).await;
+
+    assert_eq!(reopened.read().await.indexed_doc_count().await, 6);
+    assert_eq!(reopened.read().await.current_doc_count().await, 5);
+    let after_first_reopen = reopened
+        .get_iterator(None, 0, 20, false, true, vec!["text".into()])
+        .await;
+    let first_reopen_ids = after_first_reopen
+        .results
+        .iter()
+        .map(|item| item.doc_id)
+        .collect::<Vec<_>>();
+    assert_eq!(first_reopen_ids, vec![0, 1, 2, 3, 6]);
+    assert!(
+        after_first_reopen
+            .results
+            .iter()
+            .any(|item| item.doc_id == 6)
+    );
+    let zeta = reopened
+        .search(
+            "zeta".into(),
+            None,
+            QueryType::Union,
+            SearchMode::Lexical,
+            false,
+            0,
+            10,
+            ResultType::TopkCount,
+            true,
+            vec!["text".into()],
+            vec![],
+            vec![],
+            vec![],
+            QueryRewriting::SearchOnly,
+        )
+        .await;
+    assert_eq!(
+        zeta.results
+            .iter()
+            .map(|result| result.doc_id)
+            .collect::<Vec<_>>(),
+        vec![6]
+    );
+    let deleted = reopened
+        .search(
+            "epsilon".into(),
+            None,
+            QueryType::Union,
+            SearchMode::Lexical,
+            false,
+            0,
+            10,
+            ResultType::TopkCount,
+            true,
+            vec!["text".into()],
+            vec![],
+            vec![],
+            vec![],
+            QueryRewriting::SearchOnly,
+        )
+        .await;
+    assert!(deleted.results.is_empty());
+    reopened.commit().await;
+    reopened.close().await;
+
+    let reopened_again = open_index(&index_path).await.unwrap();
+    let mut final_document = serde_json::Map::new();
+    final_document.insert(
+        "text".into(),
+        serde_json::Value::String("glacier eta".into()),
+    );
+    reopened_again
+        .index_document(final_document.into_iter().collect(), FileType::None)
+        .await;
+    wait_for_pending_indexing(&reopened_again).await;
+
+    assert_eq!(reopened_again.read().await.current_doc_count().await, 6);
+    let final_docs = reopened_again
+        .get_iterator(None, 0, 20, true, true, vec!["text".into()])
+        .await;
+    let final_ids = final_docs
+        .results
+        .iter()
+        .map(|item| item.doc_id)
+        .collect::<Vec<_>>();
+    assert_eq!(final_ids, vec![0, 1, 2, 3, 4, 6, 8]);
+    let eta = reopened_again
+        .search(
+            "eta".into(),
+            None,
+            QueryType::Union,
+            SearchMode::Lexical,
+            false,
+            0,
+            10,
+            ResultType::TopkCount,
+            true,
+            vec!["text".into()],
+            vec![],
+            vec![],
+            vec![],
+            QueryRewriting::SearchOnly,
+        )
+        .await;
+    assert_eq!(
+        eta.results
+            .iter()
+            .map(|result| result.doc_id)
+            .collect::<Vec<_>>(),
+        vec![8]
+    );
+    reopened_again.commit().await;
+    reopened_again.close().await;
+
+    let final_reopen = open_index(&index_path).await.unwrap();
+    assert_eq!(final_reopen.read().await.indexed_doc_count().await, 7);
+    assert_eq!(final_reopen.read().await.current_doc_count().await, 6);
+    let persisted = final_reopen
+        .get_iterator(None, 0, 20, false, true, vec!["text".into()])
+        .await;
+    assert_eq!(
+        persisted
+            .results
+            .iter()
+            .map(|item| item.doc_id)
+            .collect::<Vec<_>>(),
+        vec![0, 1, 2, 3, 6, 8]
+    );
+    final_reopen.close().await;
+}
+
+#[tokio::test]
 /// create_index test
 async fn test_01_create_index() {
     let index_path = Path::new("tests/index_test/");

@@ -1680,6 +1680,11 @@ pub struct Shard {
 /// It also contains all properties that control indexing and intersection.
 pub struct Index {
     /// Next global DocID to allocate, restored from persisted shard high-water marks.
+    ///
+    /// Shard-local allocation is round-robin: shard `s`'s next candidate ID is
+    /// `s + indexed_doc_count * shard_number`. Restoring the maximum candidate
+    /// across shards preserves the allocator position without assuming equal
+    /// shard counts; deleted IDs remain reserved by `indexed_doc_count`.
     pub(crate) docid_global: Arc<RwLock<usize>>,
     /// Incompatible index  format change: new library can't open old format, and old library can't open new format
     pub index_format_version_major: u16,
