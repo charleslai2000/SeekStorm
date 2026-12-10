@@ -1524,9 +1524,9 @@ pub type IndexArc = Arc<RwLock<Index>>;
 /// This only waits for in-memory indexing and does not commit the index.
 pub async fn wait_for_pending_indexing(index: &IndexArc) {
     let shards = index.read().await.shard_vec.clone();
-    let semaphores = shards.iter().map(|shard| async move {
-        shard.read().await.semaphore.clone()
-    });
+    let semaphores = shards
+        .iter()
+        .map(|shard| async move { shard.read().await.semaphore.clone() });
     for semaphore in futures::future::join_all(semaphores).await {
         if let Ok(permit) = semaphore.acquire_owned().await {
             drop(permit);
@@ -1679,6 +1679,7 @@ pub struct Shard {
 /// The root object of the index. It contains all levels and all segments of the index.
 /// It also contains all properties that control indexing and intersection.
 pub struct Index {
+    /// Next global DocID to allocate, restored from persisted shard high-water marks.
     pub(crate) docid_global: Arc<RwLock<usize>>,
     /// Incompatible index  format change: new library can't open old format, and old library can't open new format
     pub index_format_version_major: u16,
@@ -3885,6 +3886,7 @@ pub async fn open_index(index_path: &Path) -> Result<IndexArc, String> {
                             }
 
                             let mut shard_vec: Vec<Arc<RwLock<Shard>>> = Vec::new();
+                            let mut next_docid_global = 0usize;
 
                             let vector_type = match index_arc.read().await.quantization {
                                 Quantization::ScalarQuantizationI8 => Precision::I8,
@@ -3961,11 +3963,15 @@ pub async fn open_index(index_path: &Path) -> Result<IndexArc, String> {
                                     shard_arc.read().await.indexed_cluster_count;
                                 index_arc.write().await.deleted_doc_count +=
                                     shard_arc.read().await.delete_hashset.len();
+                                next_docid_global = next_docid_global.max(
+                                    shard_arc.read().await.indexed_doc_count * shard_number
+                                        + shard_vec.len(),
+                                );
                                 shard_vec.push(shard_arc);
                             }
 
                             index_arc.write().await.shard_number = shard_vec.len();
-
+                            *index_arc.read().await.docid_global.write().await = next_docid_global;
                             index_arc.write().await.shard_vec = shard_vec;
 
                             let _elapsed_time = start_time.elapsed().as_nanos();

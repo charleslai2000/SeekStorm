@@ -1,8 +1,8 @@
-//! Test crate: tests need to run sequentially in the defined order (in alphabetical order of method name), not in parallel (see RUST_TEST_THREADS = "1" in .cargo/config.toml).
 //! Use: cargo test
 //! To show output use: cargo test -- --show-output
 
 use seekstorm::commit::Commit;
+use seekstorm::index::wait_for_pending_indexing;
 use seekstorm::index::{
     AccessType, Close, Clustering, DeleteDocument, DocumentCompression, FileType, FrequentwordType,
     IndexDocument, IndexDocuments, IndexMetaObject, LexicalSimilarity, NgramSet, StemmerType,
@@ -16,6 +16,214 @@ use seekstorm::vector::{Embedding, Inference, Model, Precision, Quantization};
 use seekstorm::vector_similarity::{AnnMode, VectorSimilarity};
 use std::collections::HashSet;
 use std::{fs, path::Path};
+
+#[tokio::test]
+async fn test_reopen_allocates_docids_after_persisted_deletions() {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let index_path = std::path::PathBuf::from(format!(
+        "/cache/tmp/seekstorm-reopen-docid-{}-{nonce}",
+        std::process::id()
+    ));
+    let schema: Vec<seekstorm::index::SchemaField> = serde_json::from_str(
+        r#"[{"field":"text","field_type":"Text","store":true,"index_lexical":true,"longest":true}]"#,
+    )
+    .unwrap();
+    let meta = IndexMetaObject {
+        id: 0,
+        name: "reopen-docid-regression".into(),
+        lexical_similarity: LexicalSimilarity::Bm25f,
+        tokenizer: TokenizerType::UnicodeAlphanumeric,
+        stemmer: StemmerType::None,
+        stop_words: StopwordType::None,
+        frequent_words: FrequentwordType::None,
+        ngram_indexing: NgramSet::SingleTerm as u8,
+        document_compression: DocumentCompression::None,
+        access_type: AccessType::Mmap,
+        spelling_correction: None,
+        query_completion: None,
+        clustering: Clustering::None,
+        inference: Inference::None,
+    };
+    let index = create_index(&index_path, meta, &schema, &Vec::new(), 11, true, Some(1))
+        .await
+        .unwrap();
+    let mut first = serde_json::Map::new();
+    first.insert(
+        "text".into(),
+        serde_json::Value::String("bronze falcon".into()),
+    );
+    index
+        .index_document(first.into_iter().collect(), FileType::None)
+        .await;
+    wait_for_pending_indexing(&index).await;
+    index.commit().await;
+    let before_delete = index
+        .get_iterator(None, 0, 10, false, true, vec!["text".into()])
+        .await;
+    assert_eq!(
+        before_delete
+            .results
+            .iter()
+            .map(|item| item.doc_id)
+            .collect::<Vec<_>>(),
+        vec![0]
+    );
+    index.delete_document(0).await;
+    index.commit().await;
+    let after_delete = index
+        .get_iterator(None, 0, 10, false, false, Vec::new())
+        .await;
+    assert!(after_delete.results.is_empty());
+    index.close().await;
+
+    let reopened = open_index(&index_path).await.unwrap();
+    assert_eq!(reopened.read().await.indexed_doc_count().await, 1);
+    assert_eq!(reopened.read().await.current_doc_count().await, 0);
+    assert_eq!(reopened.read().await.uncommitted_doc_count().await, 0);
+    let mut second = serde_json::Map::new();
+    second.insert(
+        "text".into(),
+        serde_json::Value::String("silver falcon memory".into()),
+    );
+    reopened
+        .index_document(second.into_iter().collect(), FileType::None)
+        .await;
+    wait_for_pending_indexing(&reopened).await;
+    assert_eq!(reopened.read().await.indexed_doc_count().await, 2);
+    assert_eq!(reopened.read().await.current_doc_count().await, 1);
+    assert_eq!(reopened.read().await.uncommitted_doc_count().await, 1);
+    let visible = reopened
+        .search(
+            "silver".into(),
+            None,
+            QueryType::Union,
+            SearchMode::Lexical,
+            false,
+            0,
+            10,
+            ResultType::TopkCount,
+            true,
+            vec!["text".into()],
+            vec![],
+            vec![],
+            vec![],
+            QueryRewriting::SearchOnly,
+        )
+        .await;
+    assert_eq!(
+        visible
+            .results
+            .iter()
+            .map(|result| result.doc_id)
+            .collect::<Vec<_>>(),
+        vec![1]
+    );
+    let hidden = reopened
+        .search(
+            "silver".into(),
+            None,
+            QueryType::Union,
+            SearchMode::Lexical,
+            false,
+            0,
+            10,
+            ResultType::TopkCount,
+            false,
+            vec!["text".into()],
+            vec![],
+            vec![],
+            vec![],
+            QueryRewriting::SearchOnly,
+        )
+        .await;
+    assert!(hidden.results.is_empty());
+    let deleted = reopened
+        .search(
+            "bronze".into(),
+            None,
+            QueryType::Union,
+            SearchMode::Lexical,
+            false,
+            0,
+            10,
+            ResultType::TopkCount,
+            true,
+            vec!["text".into()],
+            vec![],
+            vec![],
+            vec![],
+            QueryRewriting::SearchOnly,
+        )
+        .await;
+    assert!(deleted.results.is_empty());
+    reopened.commit().await;
+    assert_eq!(reopened.read().await.current_doc_count().await, 1);
+    assert_eq!(reopened.read().await.committed_doc_count().await, 2);
+    let after_add = reopened
+        .get_iterator(None, 0, 10, false, true, vec!["text".into()])
+        .await;
+    assert_eq!(
+        after_add
+            .results
+            .iter()
+            .map(|item| item.doc_id)
+            .collect::<Vec<_>>(),
+        vec![1]
+    );
+    assert_eq!(
+        after_add.results[0].doc.as_ref().unwrap()["text"],
+        "silver falcon memory"
+    );
+    reopened.close().await;
+
+    let reopened_again = open_index(&index_path).await.unwrap();
+    assert_eq!(reopened_again.read().await.indexed_doc_count().await, 2);
+    assert_eq!(reopened_again.read().await.current_doc_count().await, 1);
+    assert_eq!(reopened_again.read().await.committed_doc_count().await, 2);
+    let final_docs = reopened_again
+        .get_iterator(None, 0, 10, false, true, vec!["text".into()])
+        .await;
+    assert_eq!(
+        final_docs
+            .results
+            .iter()
+            .map(|item| item.doc_id)
+            .collect::<Vec<_>>(),
+        vec![1]
+    );
+    let found = reopened_again
+        .search(
+            "silver".into(),
+            None,
+            QueryType::Union,
+            SearchMode::Lexical,
+            false,
+            0,
+            10,
+            ResultType::TopkCount,
+            false,
+            vec!["text".into()],
+            vec![],
+            vec![],
+            vec![],
+            QueryRewriting::SearchOnly,
+        )
+        .await;
+    assert_eq!(
+        found
+            .results
+            .iter()
+            .map(|result| result.doc_id)
+            .collect::<Vec<_>>(),
+        vec![1]
+    );
+    reopened_again.close().await;
+}
 
 #[tokio::test]
 /// create_index test
