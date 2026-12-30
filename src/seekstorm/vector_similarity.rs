@@ -3292,7 +3292,7 @@ mod partial_simd_group_tests {
 
     #[test]
     fn partial_f32_simd_groups_match_scalar_for_owned_and_view_paths() {
-        for len in [2, 7, 9, 15] {
+        for len in [2, 7, 9, 10, 15] {
             assert_f32_parity(len);
         }
     }
