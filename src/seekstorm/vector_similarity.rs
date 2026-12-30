@@ -935,7 +935,7 @@ pub(crate) fn euclidean_i8(a: &[i8], b: &[i8]) -> f32 {
 pub(crate) unsafe fn euclidean_f32_avx2(query: &QuerySimd, b: &[f32]) -> f32 {
     unsafe {
         let query = match query {
-            QuerySimd::F(e) => e,
+            QuerySimd::F(e, _) => e,
             _ => {
                 println!("{:?}", query);
                 panic!("euclidean_avx2_f32 only supports f32 embeddings")
@@ -966,7 +966,7 @@ pub(crate) unsafe fn euclidean_f32_avx2(query: &QuerySimd, b: &[f32]) -> f32 {
 pub(crate) unsafe fn euclidean_i8_avx2(query: &QuerySimd, b: &[i8]) -> i32 {
     unsafe {
         let query = match query {
-            QuerySimd::I(e) => e,
+            QuerySimd::I(e, _) => e,
             _ => {
                 println!("{:?}", query);
                 panic!("euclidean_avx2_i8 only supports i8 embeddings")
@@ -1038,12 +1038,19 @@ pub(crate) type QuerySimdLaneF = f32;
 #[derive(Clone, Debug)]
 pub(crate) enum QuerySimd {
     /// Integer (i8) query, lane-packed for the active SIMD backend.
-    I(Vec<QuerySimdLaneI>),
+    I(Vec<QuerySimdLaneI>, Option<Embedding>),
     /// f32 query, lane-packed for the active SIMD backend.
-    F(Vec<QuerySimdLaneF>),
+    F(Vec<QuerySimdLaneF>, Option<Embedding>),
 }
 
 impl QuerySimd {
+    #[inline(always)]
+    fn scalar_fallback(&self) -> Option<&Embedding> {
+        match self {
+            QuerySimd::I(_, fallback) | QuerySimd::F(_, fallback) => fallback.as_ref(),
+        }
+    }
+
     /// Pre-pack `query` into the platform-native SIMD lane layout.
     /// Dispatches at compile time to the AVX2 implementation on x86_64, the
     /// NEON implementation on aarch64, and a plain `Vec` clone everywhere
@@ -1061,8 +1068,8 @@ impl QuerySimd {
         #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         {
             match query {
-                Embedding::I8(e) => QuerySimd::I(e.clone()),
-                Embedding::F32(e) => QuerySimd::F(e.clone()),
+                Embedding::I8(e) => QuerySimd::I(e.clone(), None),
+                Embedding::F32(e) => QuerySimd::F(e.clone(), None),
             }
         }
     }
@@ -1072,20 +1079,22 @@ impl QuerySimd {
         unsafe {
             match query {
                 Embedding::I8(e) => {
-                    let mut q = Vec::with_capacity(e.len() >> 5);
-                    for i in (0..e.len()).step_by(32) {
-                        q.push(_mm256_loadu_si256(e.as_ptr().add(i) as *const __m256i));
+                    let mut q = Vec::with_capacity(e.len() / 32);
+                    for chunk in e.chunks_exact(32) {
+                        q.push(_mm256_loadu_si256(chunk.as_ptr() as *const __m256i));
                     }
 
-                    QuerySimd::I(q)
+                    let fallback = (e.len() % 32 != 0).then(|| Embedding::I8(e.clone()));
+                    QuerySimd::I(q, fallback)
                 }
                 Embedding::F32(e) => {
-                    let mut q = Vec::with_capacity(e.len() >> 3);
-                    for i in (0..e.len()).step_by(8) {
-                        q.push(_mm256_loadu_ps(e.as_ptr().add(i)));
+                    let mut q = Vec::with_capacity(e.len() / 8);
+                    for chunk in e.chunks_exact(8) {
+                        q.push(_mm256_loadu_ps(chunk.as_ptr()));
                     }
 
-                    QuerySimd::F(q)
+                    let fallback = (e.len() % 8 != 0).then(|| Embedding::F32(e.clone()));
+                    QuerySimd::F(q, fallback)
                 }
             }
         }
@@ -1097,18 +1106,20 @@ impl QuerySimd {
         unsafe {
             match query {
                 Embedding::I8(e) => {
-                    let mut q = Vec::with_capacity(e.len() >> 4);
-                    for i in (0..e.len()).step_by(16) {
-                        q.push(vld1q_s8(e.as_ptr().add(i)));
+                    let mut q = Vec::with_capacity(e.len() / 16);
+                    for chunk in e.chunks_exact(16) {
+                        q.push(vld1q_s8(chunk.as_ptr()));
                     }
-                    QuerySimd::I(q)
+                    let fallback = (e.len() % 16 != 0).then(|| Embedding::I8(e.clone()));
+                    QuerySimd::I(q, fallback)
                 }
                 Embedding::F32(e) => {
-                    let mut q = Vec::with_capacity(e.len() >> 2);
-                    for i in (0..e.len()).step_by(4) {
-                        q.push(vld1q_f32(e.as_ptr().add(i)));
+                    let mut q = Vec::with_capacity(e.len() / 4);
+                    for chunk in e.chunks_exact(4) {
+                        q.push(vld1q_f32(chunk.as_ptr()));
                     }
-                    QuerySimd::F(q)
+                    let fallback = (e.len() % 4 != 0).then(|| Embedding::F32(e.clone()));
+                    QuerySimd::F(q, fallback)
                 }
             }
         }
@@ -1120,7 +1131,7 @@ impl QuerySimd {
 pub(crate) unsafe fn dot_f32_avx2(query: &QuerySimd, emb: &[f32]) -> f32 {
     unsafe {
         let query = match query {
-            QuerySimd::F(e) => e,
+            QuerySimd::F(e, _) => e,
             _ => {
                 println!("{:?}", query);
                 panic!("dot_f32 only supports f32 embeddings")
@@ -1146,7 +1157,7 @@ pub(crate) unsafe fn dot_f32_avx2(query: &QuerySimd, emb: &[f32]) -> f32 {
 pub(crate) unsafe fn dot_i8_avx2(query: &QuerySimd, emb: &[i8]) -> i32 {
     unsafe {
         let query = match query {
-            QuerySimd::I(e) => e,
+            QuerySimd::I(e, _) => e,
             _ => {
                 println!("{:?}", query);
                 panic!("dot_i8 only supports i8 embeddings3")
@@ -2166,7 +2177,7 @@ pub(crate) unsafe fn quantize_f32_to_i8_neon(input: &[f32]) -> Embedding {
 pub(crate) unsafe fn dot_f32_neon(query: &QuerySimd, emb: &[f32]) -> f32 {
     unsafe {
         let query = match query {
-            QuerySimd::F(e) => e,
+            QuerySimd::F(e, _) => e,
             _ => panic!("dot_f32_neon only supports f32 embeddings"),
         };
         let mut sum = vdupq_n_f32(0.0);
@@ -2183,7 +2194,7 @@ pub(crate) unsafe fn dot_f32_neon(query: &QuerySimd, emb: &[f32]) -> f32 {
 pub(crate) unsafe fn dot_i8_neon(query: &QuerySimd, emb: &[i8]) -> i32 {
     unsafe {
         let query = match query {
-            QuerySimd::I(e) => e,
+            QuerySimd::I(e, _) => e,
             _ => panic!("dot_i8_neon only supports i8 embeddings"),
         };
         let mut acc = vdupq_n_s32(0);
@@ -2203,7 +2214,7 @@ pub(crate) unsafe fn dot_i8_neon(query: &QuerySimd, emb: &[i8]) -> i32 {
 pub(crate) unsafe fn euclidean_f32_neon(query: &QuerySimd, b: &[f32]) -> f32 {
     unsafe {
         let query = match query {
-            QuerySimd::F(e) => e,
+            QuerySimd::F(e, _) => e,
             _ => panic!("euclidean_f32_neon only supports f32 embeddings"),
         };
         let mut sum = vdupq_n_f32(0.0);
@@ -2221,7 +2232,7 @@ pub(crate) unsafe fn euclidean_f32_neon(query: &QuerySimd, b: &[f32]) -> f32 {
 pub(crate) unsafe fn euclidean_i8_neon(query: &QuerySimd, b: &[i8]) -> i32 {
     unsafe {
         let query = match query {
-            QuerySimd::I(e) => e,
+            QuerySimd::I(e, _) => e,
             _ => panic!("euclidean_i8_neon only supports i8 embeddings"),
         };
         let mut acc = vdupq_n_s32(0);
@@ -2845,6 +2856,17 @@ pub(crate) unsafe fn similarity_embedding_view_simd(
     quantization: Quantization,
     non_affine: bool,
 ) -> f32 {
+    if let Some(query_embedding) = query.scalar_fallback() {
+        return similarity_embedding_view(
+            query_embedding,
+            emb,
+            scale_norm,
+            vector_similarity,
+            quantization,
+            non_affine,
+        );
+    }
+
     #[cfg(target_arch = "x86_64")]
     unsafe {
         similarity_embedding_view_avx2(
@@ -2870,8 +2892,8 @@ pub(crate) unsafe fn similarity_embedding_view_simd(
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
         let query_emb = match query {
-            QuerySimd::I(q) => Embedding::I8(q.clone()),
-            QuerySimd::F(q) => Embedding::F32(q.clone()),
+            QuerySimd::I(q, _) => Embedding::I8(q.clone()),
+            QuerySimd::F(q, _) => Embedding::F32(q.clone()),
         };
         similarity_embedding_view(
             &query_emb,
@@ -2894,6 +2916,17 @@ pub(crate) unsafe fn similarity_embedding_simd(
     quantization: Quantization,
     non_affine: bool,
 ) -> f32 {
+    if let Some(query_embedding) = query.scalar_fallback() {
+        return similarity_embedding(
+            query_embedding,
+            emb,
+            scale_norm,
+            vector_similarity,
+            quantization,
+            non_affine,
+        );
+    }
+
     #[cfg(target_arch = "x86_64")]
     unsafe {
         similarity_embedding_avx2(
@@ -2919,8 +2952,8 @@ pub(crate) unsafe fn similarity_embedding_simd(
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
         let query_emb = match query {
-            QuerySimd::I(q) => Embedding::I8(q.clone()),
-            QuerySimd::F(q) => Embedding::F32(q.clone()),
+            QuerySimd::I(q, _) => Embedding::I8(q.clone()),
+            QuerySimd::F(q, _) => Embedding::F32(q.clone()),
         };
         similarity_embedding(
             &query_emb,
@@ -3170,14 +3203,8 @@ mod partial_simd_group_tests {
             VectorSimilarity::Cosine,
             VectorSimilarity::Euclidean,
         ] {
-            let scalar = similarity_embedding(
-                &query,
-                &candidate,
-                None,
-                metric,
-                Quantization::None,
-                false,
-            );
+            let scalar =
+                similarity_embedding(&query, &candidate, None, metric, Quantization::None, false);
             let simd = unsafe {
                 similarity_embedding_simd(
                     &query_simd,
@@ -3195,14 +3222,8 @@ mod partial_simd_group_tests {
                 unreachable!()
             };
             let view = EmbeddingView::F32(candidate_values);
-            let scalar_view = similarity_embedding_view(
-                &query,
-                &view,
-                None,
-                metric,
-                Quantization::None,
-                false,
-            );
+            let scalar_view =
+                similarity_embedding_view(&query, &view, None, metric, Quantization::None, false);
             let simd_view = unsafe {
                 similarity_embedding_view_simd(
                     &query_simd,
@@ -3213,7 +3234,10 @@ mod partial_simd_group_tests {
                     false,
                 )
             };
-            assert!(simd_view.is_finite(), "view {metric:?}, len={len}: {simd_view}");
+            assert!(
+                simd_view.is_finite(),
+                "view {metric:?}, len={len}: {simd_view}"
+            );
             assert_eq!(simd_view, scalar_view, "view {metric:?}, len={len}");
         }
     }
@@ -3227,14 +3251,8 @@ mod partial_simd_group_tests {
             VectorSimilarity::Cosine,
             VectorSimilarity::Euclidean,
         ] {
-            let scalar = similarity_embedding(
-                &query,
-                &candidate,
-                None,
-                metric,
-                Quantization::None,
-                false,
-            );
+            let scalar =
+                similarity_embedding(&query, &candidate, None, metric, Quantization::None, false);
             let simd = unsafe {
                 similarity_embedding_simd(
                     &query_simd,
@@ -3252,14 +3270,8 @@ mod partial_simd_group_tests {
                 unreachable!()
             };
             let view = EmbeddingView::I8(candidate_values);
-            let scalar_view = similarity_embedding_view(
-                &query,
-                &view,
-                None,
-                metric,
-                Quantization::None,
-                false,
-            );
+            let scalar_view =
+                similarity_embedding_view(&query, &view, None, metric, Quantization::None, false);
             let simd_view = unsafe {
                 similarity_embedding_view_simd(
                     &query_simd,
@@ -3270,7 +3282,10 @@ mod partial_simd_group_tests {
                     false,
                 )
             };
-            assert!(simd_view.is_finite(), "view {metric:?}, len={len}: {simd_view}");
+            assert!(
+                simd_view.is_finite(),
+                "view {metric:?}, len={len}: {simd_view}"
+            );
             assert_eq!(simd_view, scalar_view, "view {metric:?}, len={len}");
         }
     }

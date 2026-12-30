@@ -8,6 +8,7 @@ use seekstorm::iterator::GetIterator;
 use seekstorm::search::{QueryRewriting, QueryType, ResultType, Search, SearchMode};
 use seekstorm::vector::{Embedding, Inference, Precision, Quantization};
 use seekstorm::vector_similarity::{AnnMode, VectorSimilarity};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -36,6 +37,10 @@ impl TestRoot {
 
 impl Drop for TestRoot {
     fn drop(&mut self) {
+        if std::thread::panicking() {
+            eprintln!("preserving failing G107 index root: {}", self.0.display());
+            return;
+        }
         let _ = fs::remove_dir_all(&self.0);
     }
 }
@@ -254,6 +259,46 @@ async fn multi_shard_completion_and_vector_paths_survive_commit_and_reopen() {
         .await;
     assert_eq!(vector_results.result_count, 4);
     assert_eq!(vector_results.results.len(), 4);
+    let text_by_doc_id: HashMap<_, _> = iterated
+        .results
+        .iter()
+        .map(|item| {
+            (
+                item.doc_id as usize,
+                item.doc.as_ref().unwrap()["text"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned(),
+            )
+        })
+        .collect();
+    let mut vector_order = Vec::with_capacity(vector_results.results.len());
+    for result in &vector_results.results {
+        assert!(
+            result.score.is_finite(),
+            "non-finite vector score: {result:?}"
+        );
+        #[cfg(feature = "vb")]
+        assert!(
+            result.vector_score.is_finite(),
+            "non-finite per-vector score: {result:?}"
+        );
+        vector_order.push(
+            text_by_doc_id
+                .get(&result.doc_id)
+                .expect("vector result has an iterated document identity")
+                .clone(),
+        );
+    }
+    assert_eq!(
+        vector_order,
+        vec![
+            "amber river",
+            "copper mountain",
+            "violet ocean",
+            "silver forest"
+        ]
+    );
 
     let reopened_weak = Arc::downgrade(&reopened);
     reopened.close().await;
