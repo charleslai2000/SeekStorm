@@ -3144,3 +3144,148 @@ mod neon_parity_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod partial_simd_group_tests {
+    use super::*;
+
+    fn f32_values(len: usize, seed: f32) -> Vec<f32> {
+        (0..len)
+            .map(|i| seed + i as f32 * 0.173 - (i % 3) as f32 * 0.29)
+            .collect()
+    }
+
+    fn i8_values(len: usize, seed: i16) -> Vec<i8> {
+        (0..len)
+            .map(|i| (seed + (i as i16 * 19) % 101 - 50) as i8)
+            .collect()
+    }
+
+    fn assert_f32_parity(len: usize) {
+        let query = Embedding::F32(f32_values(len, 0.37));
+        let candidate = Embedding::F32(f32_values(len, -0.21));
+        let query_simd = unsafe { QuerySimd::new(&query) };
+        for metric in [
+            VectorSimilarity::Dot,
+            VectorSimilarity::Cosine,
+            VectorSimilarity::Euclidean,
+        ] {
+            let scalar = similarity_embedding(
+                &query,
+                &candidate,
+                None,
+                metric,
+                Quantization::None,
+                false,
+            );
+            let simd = unsafe {
+                similarity_embedding_simd(
+                    &query_simd,
+                    &candidate,
+                    None,
+                    metric,
+                    Quantization::None,
+                    false,
+                )
+            };
+            assert!(simd.is_finite(), "{metric:?}, len={len}: {simd}");
+            assert_eq!(simd, scalar, "{metric:?}, len={len}");
+
+            let Embedding::F32(candidate_values) = &candidate else {
+                unreachable!()
+            };
+            let view = EmbeddingView::F32(candidate_values);
+            let scalar_view = similarity_embedding_view(
+                &query,
+                &view,
+                None,
+                metric,
+                Quantization::None,
+                false,
+            );
+            let simd_view = unsafe {
+                similarity_embedding_view_simd(
+                    &query_simd,
+                    &view,
+                    None,
+                    metric,
+                    Quantization::None,
+                    false,
+                )
+            };
+            assert!(simd_view.is_finite(), "view {metric:?}, len={len}: {simd_view}");
+            assert_eq!(simd_view, scalar_view, "view {metric:?}, len={len}");
+        }
+    }
+
+    fn assert_i8_parity(len: usize) {
+        let query = Embedding::I8(i8_values(len, 7));
+        let candidate = Embedding::I8(i8_values(len, -11));
+        let query_simd = unsafe { QuerySimd::new(&query) };
+        for metric in [
+            VectorSimilarity::Dot,
+            VectorSimilarity::Cosine,
+            VectorSimilarity::Euclidean,
+        ] {
+            let scalar = similarity_embedding(
+                &query,
+                &candidate,
+                None,
+                metric,
+                Quantization::None,
+                false,
+            );
+            let simd = unsafe {
+                similarity_embedding_simd(
+                    &query_simd,
+                    &candidate,
+                    None,
+                    metric,
+                    Quantization::None,
+                    false,
+                )
+            };
+            assert!(simd.is_finite(), "{metric:?}, len={len}: {simd}");
+            assert_eq!(simd, scalar, "{metric:?}, len={len}");
+
+            let Embedding::I8(candidate_values) = &candidate else {
+                unreachable!()
+            };
+            let view = EmbeddingView::I8(candidate_values);
+            let scalar_view = similarity_embedding_view(
+                &query,
+                &view,
+                None,
+                metric,
+                Quantization::None,
+                false,
+            );
+            let simd_view = unsafe {
+                similarity_embedding_view_simd(
+                    &query_simd,
+                    &view,
+                    None,
+                    metric,
+                    Quantization::None,
+                    false,
+                )
+            };
+            assert!(simd_view.is_finite(), "view {metric:?}, len={len}: {simd_view}");
+            assert_eq!(simd_view, scalar_view, "view {metric:?}, len={len}");
+        }
+    }
+
+    #[test]
+    fn partial_f32_simd_groups_match_scalar_for_owned_and_view_paths() {
+        for len in [2, 7, 9, 15] {
+            assert_f32_parity(len);
+        }
+    }
+
+    #[test]
+    fn partial_i8_simd_groups_match_scalar_for_owned_and_view_paths() {
+        for len in [2, 31, 33, 63] {
+            assert_i8_parity(len);
+        }
+    }
+}
