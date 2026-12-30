@@ -283,12 +283,23 @@ async fn multi_shard_completion_and_vector_paths_survive_commit_and_reopen() {
             result.vector_score.is_finite(),
             "non-finite per-vector score: {result:?}"
         );
-        vector_order.push(
-            text_by_doc_id
-                .get(&result.doc_id)
-                .expect("vector result has an iterated document identity")
-                .clone(),
+        let text = text_by_doc_id
+            .get(&result.doc_id)
+            .expect("vector result has an iterated document identity");
+        #[cfg(feature = "vb")]
+        eprintln!(
+            "reopened vector result doc_id={} text={text:?} score_bits={:08x} vector_score_bits={:08x}",
+            result.doc_id,
+            result.score.to_bits(),
+            result.vector_score.to_bits()
         );
+        #[cfg(not(feature = "vb"))]
+        eprintln!(
+            "reopened vector result doc_id={} text={text:?} score_bits={:08x}",
+            result.doc_id,
+            result.score.to_bits()
+        );
+        vector_order.push(text.clone());
     }
     assert_eq!(
         vector_order,
