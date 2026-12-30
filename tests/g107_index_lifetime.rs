@@ -126,12 +126,19 @@ async fn created_and_opened_index_release_after_last_owner() {
     wait_for_pending_indexing(&index).await;
     index.commit().await;
 
+    let created_clone = Arc::clone(&index);
     let created_weak = Arc::downgrade(&index);
     drop(index);
     assert!(
-        created_weak.upgrade().is_none(),
-        "created index remains strongly retained after committed owner drop"
+        created_weak.upgrade().is_some(),
+        "external clone did not retain the created index"
     );
+    let created_results = created_clone
+        .get_iterator(None, 0, 10, false, true, vec!["text".into()])
+        .await;
+    assert_eq!(created_results.results.len(), 1);
+    drop(created_clone);
+    assert!(created_weak.upgrade().is_none());
     assert_no_kernel_references(&index_path);
 
     let reopened = open_index(&index_path).await.expect("open existing index");
