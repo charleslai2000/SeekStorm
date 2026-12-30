@@ -75,6 +75,37 @@ fn document(text: &str) -> Document {
     Document::from_iter([("text".into(), serde_json::Value::String(text.into()))])
 }
 
+fn f32_ulp_distance(left: f32, right: f32) -> u32 {
+    if left == right {
+        return 0;
+    }
+    let ordered = |value: f32| {
+        let bits = value.to_bits();
+        if bits & 0x8000_0000 == 0 {
+            bits | 0x8000_0000
+        } else {
+            !bits
+        }
+    };
+    ordered(left).abs_diff(ordered(right))
+}
+
+fn assert_score_within_ulps(actual: f32, expected: f32, max_ulps: u32, identity: &str) {
+    assert!(
+        actual.is_finite(),
+        "non-finite score for {identity}: {actual}"
+    );
+    if expected == 0.0 {
+        assert_eq!(actual, 0.0, "nonzero score for {identity}");
+    } else {
+        let distance = f32_ulp_distance(actual, expected);
+        assert!(
+            distance <= max_ulps,
+            "score for {identity}: actual={actual:?} expected={expected:?} ulp_distance={distance}"
+        );
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn kernel_references(index_path: &Path) -> Vec<String> {
     let root = fs::canonicalize(index_path).expect("canonicalize index root");
@@ -182,14 +213,15 @@ async fn multi_shard_completion_and_vector_paths_survive_commit_and_reopen() {
     let index = create_index(&index_path, meta, &schema, &Vec::new(), 11, true, Some(2))
         .await
         .expect("create two-shard index");
-    for (text, vector) in [
-        ("amber river", vec![1.0, 0.0]),
+    let rows = [
+        ("amber river", vec![1.0_f32, 0.0]),
         ("silver forest", vec![0.0, 1.0]),
         ("copper mountain", vec![0.8, 0.2]),
         ("violet ocean", vec![0.2, 0.8]),
-    ] {
+    ];
+    for (text, vector) in &rows {
         let mut document = Document::new();
-        document.insert("text".into(), serde_json::Value::String(text.into()));
+        document.insert("text".into(), serde_json::Value::String((*text).into()));
         document.insert("vector".into(), serde_json::json!(vector));
         index.index_document(document, FileType::None).await;
     }
@@ -273,19 +305,25 @@ async fn multi_shard_completion_and_vector_paths_survive_commit_and_reopen() {
         })
         .collect();
     let mut vector_order = Vec::with_capacity(vector_results.results.len());
+    let query_embedding = [1.0_f32, 0.0_f32];
     for result in &vector_results.results {
-        assert!(
-            result.score.is_finite(),
-            "non-finite vector score: {result:?}"
-        );
-        #[cfg(feature = "vb")]
-        assert!(
-            result.vector_score.is_finite(),
-            "non-finite per-vector score: {result:?}"
-        );
         let text = text_by_doc_id
             .get(&result.doc_id)
             .expect("vector result has an iterated document identity");
+        let vector = &rows
+            .iter()
+            .find(|(body, _)| *body == text.as_str())
+            .expect("returned identity is in the original input rows")
+            .1;
+        let squared_distance = vector
+            .iter()
+            .zip(query_embedding)
+            .map(|(&value, query)| (f64::from(query) - f64::from(value)).powi(2))
+            .sum::<f64>();
+        let expected_score = -(squared_distance as f32);
+        assert_score_within_ulps(result.score, expected_score, 4, text);
+        #[cfg(feature = "vb")]
+        assert_score_within_ulps(result.vector_score, -expected_score, 4, text);
         #[cfg(feature = "vb")]
         eprintln!(
             "reopened vector result doc_id={} text={text:?} score_bits={:08x} vector_score_bits={:08x}",
