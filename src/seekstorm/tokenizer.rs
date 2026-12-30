@@ -130,22 +130,12 @@ pub(crate) async fn tokenizer(
     token_per_field_max: u32,
     position_per_term_max: usize,
     is_query: bool,
+    (max_completion_entries, completion_len): (usize, usize),
     query_type: &mut QueryType,
     ngram_indexing: u8,
     indexed_field_id: usize,
     indexed_field_number: usize,
 ) {
-    let (max_completion_entries, completion_len) = if is_query {
-        (0, 0)
-    } else {
-        let root_index = &index.index_option.as_ref().unwrap().read().await;
-        if let Some(v) = root_index.completion_option.as_ref() {
-            (root_index.max_completion_entries, v.read().await.len())
-        } else {
-            (0, 0)
-        }
-    };
-
     let token_per_field_max_capped = cmp::max(token_per_field_max, 65_536);
 
     let text_normalized;

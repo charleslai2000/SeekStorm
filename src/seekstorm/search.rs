@@ -1644,6 +1644,7 @@ impl Search for IndexArc {
             let facet_filter_clone = facet_filter.clone();
             let result_sort_clone = result_sort.clone();
             let shard_id = shard.read().await.meta.id;
+            let root_index = Arc::clone(self);
 
             result_object_list.push(INDEX_RUNTIME.handle().spawn(async move {
                 match query_mode_clone {
@@ -1677,6 +1678,7 @@ impl Search for IndexArc {
                     } => {
                         let mut rlo_vector = shard_clone
                             .search_vector_shard(
+                                &root_index,
                                 query_vector_clone,
                                 offset + length,
                                 include_uncommitted,
@@ -1720,6 +1722,7 @@ impl Search for IndexArc {
                         }
                         let mut rlo_vector = shard_clone
                             .search_vector_shard(
+                                &root_index,
                                 query_vector_clone,
                                 offset + length,
                                 include_uncommitted,
@@ -3034,6 +3037,7 @@ impl SearchLexicalShard for ShardArc {
                 u16::MAX as u32,
                 MAX_POSITIONS_PER_TERM,
                 true,
+                (0, 0),
                 &mut query_type_mut,
                 shard_ref.meta.ngram_indexing,
                 0,

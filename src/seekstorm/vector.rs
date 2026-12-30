@@ -1,7 +1,7 @@
 use crate::vector_similarity::VectorSimilarity;
 use crate::{
     clustering::{ClusterHeader, Medoid, ParentMedoid},
-    index::{Clustering, Document, FieldType, IS_SYSTEM_LE, Shard, ShardArc},
+    index::{Clustering, Document, FieldType, IS_SYSTEM_LE, IndexArc, Shard, ShardArc},
     min_heap,
     search::ResultObject,
     utils::decode_bytes_from_base64_string,
@@ -497,8 +497,8 @@ impl TopK {
 }
 
 impl Shard {
-    pub(crate) async fn embed_vector_shard(&mut self) {
-        let index = self.index_option.as_ref().unwrap().read().await;
+    pub(crate) async fn embed_vector_shard(&mut self, root_index: &IndexArc) {
+        let index = root_index.read().await;
         let model = if let Some(model) = index.embedding_model_option.as_ref() {
             model
         } else {
@@ -541,7 +541,12 @@ impl Shard {
         self.chunks_string.clear();
     }
 
-    pub(crate) async fn index_vector_shard(&mut self, doc_id: usize, document: &Document) {
+    pub(crate) async fn index_vector_shard(
+        &mut self,
+        doc_id: usize,
+        document: &Document,
+        root_index: &IndexArc,
+    ) {
         if !self.is_vector_indexing {
             return;
         }
@@ -571,7 +576,7 @@ impl Shard {
                             self.indexed_vector_count += 1;
 
                             if self.chunks_string.len() >= 256 {
-                                self.embed_vector_shard().await;
+                                self.embed_vector_shard(root_index).await;
                             }
                         }
                     }
@@ -966,7 +971,7 @@ impl Shard {
         }
     }
 
-    pub(crate) async fn commit_vector_shard(&mut self) {
+    pub(crate) async fn commit_vector_shard(&mut self, root_index: &IndexArc) {
         if self.is_last_level_incomplete {
             let vector_dimensions = self.vector_dimensions;
             let vector_type = match self.quantization {
@@ -1063,7 +1068,7 @@ impl Shard {
         }
 
         if !self.chunks_string.is_empty() {
-            self.embed_vector_shard().await;
+            self.embed_vector_shard(root_index).await;
         }
 
         let enable_clustering = if let Clustering::Fixed(size) = self.meta.clustering {
@@ -1126,6 +1131,7 @@ impl Shard {
 pub(crate) trait SearchVectorShard {
     async fn search_vector_shard(
         &self,
+        root_index: &IndexArc,
         query_vector: Option<(Embedding, f32, f32, i16, i32)>,
         length: usize,
         include_uncommitted: bool,
@@ -1222,6 +1228,7 @@ impl Shard {
 impl SearchVectorShard for ShardArc {
     async fn search_vector_shard(
         &self,
+        root_index: &IndexArc,
         query_vector: Option<(Embedding, f32, f32, i16, i32)>,
         length: usize,
         include_uncommitted: bool,
@@ -1232,7 +1239,7 @@ impl SearchVectorShard for ShardArc {
         let mut result_object: ResultObject = Default::default();
 
         if include_uncommitted && !self.read().await.chunks_string.is_empty() {
-            self.write().await.embed_vector_shard().await;
+            self.write().await.embed_vector_shard(root_index).await;
         }
 
         let shard_ref = self.read().await;

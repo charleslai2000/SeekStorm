@@ -1,0 +1,351 @@
+use seekstorm::commit::Commit;
+use seekstorm::index::{
+    AccessType, Close, Clustering, Document, DocumentCompression, FileType, FrequentwordType,
+    IndexDocument, IndexMetaObject, LexicalSimilarity, NgramSet, QueryCompletion, StemmerType,
+    StopwordType, TokenizerType, create_index, open_index, wait_for_pending_indexing,
+};
+use seekstorm::iterator::GetIterator;
+use seekstorm::search::{QueryRewriting, QueryType, ResultType, Search, SearchMode};
+use seekstorm::vector::{Embedding, Inference, Precision, Quantization};
+use seekstorm::vector_similarity::{AnnMode, VectorSimilarity};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+struct TestRoot(PathBuf);
+
+impl TestRoot {
+    fn new() -> Self {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock before unix epoch")
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "g107-index-lifetime-{}-{nonce}",
+            std::process::id()
+        ));
+        fs::create_dir(&path).expect("create unique test root");
+        Self(path)
+    }
+
+    fn index_path(&self) -> PathBuf {
+        self.0.join("index")
+    }
+}
+
+impl Drop for TestRoot {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn meta() -> IndexMetaObject {
+    IndexMetaObject {
+        id: 107,
+        name: "g107-index-lifetime".into(),
+        lexical_similarity: LexicalSimilarity::Bm25f,
+        tokenizer: TokenizerType::UnicodeAlphanumeric,
+        stemmer: StemmerType::None,
+        stop_words: StopwordType::None,
+        frequent_words: FrequentwordType::None,
+        ngram_indexing: NgramSet::SingleTerm as u8,
+        document_compression: DocumentCompression::None,
+        access_type: AccessType::Mmap,
+        spelling_correction: None,
+        query_completion: None,
+        clustering: Clustering::None,
+        inference: Inference::None,
+    }
+}
+
+fn schema() -> Vec<seekstorm::index::SchemaField> {
+    serde_json::from_str(
+        r#"[{"field":"text","field_type":"Text","store":true,"index_lexical":true,"longest":true}]"#,
+    )
+    .expect("decode test schema")
+}
+
+fn document(text: &str) -> Document {
+    Document::from_iter([("text".into(), serde_json::Value::String(text.into()))])
+}
+
+#[cfg(target_os = "linux")]
+fn kernel_references(index_path: &Path) -> Vec<String> {
+    let root = fs::canonicalize(index_path).expect("canonicalize index root");
+    let mut references: Vec<_> = fs::read_dir("/proc/self/fd")
+        .expect("read process file descriptors")
+        .filter_map(Result::ok)
+        .filter_map(|entry| fs::read_link(entry.path()).ok())
+        .filter(|target| target.starts_with(&root))
+        .map(|path| format!("fd:{path:?}"))
+        .collect();
+
+    let mappings = fs::read_to_string("/proc/self/maps").expect("read process mappings");
+    references.extend(
+        mappings
+            .lines()
+            .filter_map(|line| line.split_whitespace().last())
+            .filter(|name| Path::new(name).starts_with(&root))
+            .map(|path| format!("map:{path}")),
+    );
+    references
+}
+
+#[cfg(not(target_os = "linux"))]
+fn kernel_references(_index_path: &Path) -> Vec<String> {
+    Vec::new()
+}
+
+fn assert_no_kernel_references(index_path: &Path) {
+    let references = kernel_references(index_path);
+    assert!(
+        references.is_empty(),
+        "index kernel references remain: {references:?}"
+    );
+}
+
+#[tokio::test]
+async fn created_and_opened_index_release_after_last_owner() {
+    let test_root = TestRoot::new();
+    let index_path = test_root.index_path();
+    let index = create_index(
+        &index_path,
+        meta(),
+        &schema(),
+        &Vec::new(),
+        11,
+        true,
+        Some(1),
+    )
+    .await
+    .expect("create index");
+    index
+        .index_document(document("g107 lifecycle regression"), FileType::None)
+        .await;
+    wait_for_pending_indexing(&index).await;
+    index.commit().await;
+
+    let created_weak = Arc::downgrade(&index);
+    drop(index);
+    assert!(
+        created_weak.upgrade().is_none(),
+        "created index remains strongly retained after committed owner drop"
+    );
+    assert_no_kernel_references(&index_path);
+
+    let reopened = open_index(&index_path).await.expect("open existing index");
+    let opened_weak = Arc::downgrade(&reopened);
+    reopened.close().await;
+    drop(reopened);
+    assert!(
+        opened_weak.upgrade().is_none(),
+        "opened index remains strongly retained after close and last owner drop"
+    );
+    assert_no_kernel_references(&index_path);
+}
+
+#[tokio::test]
+async fn multi_shard_completion_and_vector_paths_survive_commit_and_reopen() {
+    let test_root = TestRoot::new();
+    let index_path = test_root.index_path();
+    let mut meta = meta();
+    meta.query_completion = Some(QueryCompletion {
+        max_completion_entries: 128,
+    });
+    meta.inference = Inference::External {
+        dimensions: 2,
+        precision: Precision::F32,
+        quantization: Quantization::None,
+        similarity: VectorSimilarity::Euclidean,
+    };
+    let schema: Vec<seekstorm::index::SchemaField> = serde_json::from_str(
+        r#"[
+            {"field":"text","field_type":"Text","store":true,"index_lexical":true,"longest":true,"completion_source":true},
+            {"field":"vector","field_type":"Json","store":false,"index_lexical":false,"index_vector":true}
+        ]"#,
+    )
+    .expect("decode completion and vector schema");
+
+    let index = create_index(&index_path, meta, &schema, &Vec::new(), 11, true, Some(2))
+        .await
+        .expect("create two-shard index");
+    for (text, vector) in [
+        ("amber river", vec![1.0, 0.0]),
+        ("silver forest", vec![0.0, 1.0]),
+        ("copper mountain", vec![0.8, 0.2]),
+        ("violet ocean", vec![0.2, 0.8]),
+    ] {
+        let mut document = Document::new();
+        document.insert("text".into(), serde_json::Value::String(text.into()));
+        document.insert("vector".into(), serde_json::json!(vector));
+        index.index_document(document, FileType::None).await;
+    }
+    wait_for_pending_indexing(&index).await;
+    index.commit().await;
+    assert_eq!(index.read().await.indexed_doc_count().await, 4);
+    assert_eq!(index.read().await.indexed_vector_count().await, 4);
+
+    let completions_path = index_path.join("completions.csv");
+    index.close().await;
+    assert!(
+        fs::metadata(&completions_path)
+            .expect("completion file persisted")
+            .len()
+            > 0,
+        "completion source data was not committed"
+    );
+    let created_weak = Arc::downgrade(&index);
+    drop(index);
+    assert!(created_weak.upgrade().is_none());
+    assert_no_kernel_references(&index_path);
+
+    let reopened = open_index(&index_path)
+        .await
+        .expect("reopen two-shard index");
+    assert_eq!(reopened.read().await.indexed_doc_count().await, 4);
+    assert_eq!(reopened.read().await.indexed_vector_count().await, 4);
+    let iterated = reopened
+        .get_iterator(None, 0, 10, false, true, vec!["text".into()])
+        .await;
+    let mut actual_texts: Vec<_> = iterated
+        .results
+        .iter()
+        .map(|item| item.doc.as_ref().unwrap()["text"].as_str().unwrap())
+        .collect();
+    actual_texts.sort_unstable();
+    assert_eq!(
+        actual_texts,
+        vec![
+            "amber river",
+            "copper mountain",
+            "silver forest",
+            "violet ocean"
+        ]
+    );
+
+    let vector_results = reopened
+        .search(
+            String::new(),
+            Some(Embedding::F32(vec![1.0, 0.0])),
+            QueryType::Union,
+            SearchMode::Vector {
+                similarity_threshold: None,
+                ann_mode: AnnMode::All,
+            },
+            false,
+            0,
+            10,
+            ResultType::TopkCount,
+            false,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            QueryRewriting::SearchOnly,
+        )
+        .await;
+    assert_eq!(vector_results.result_count, 4);
+    assert_eq!(vector_results.results.len(), 4);
+
+    let reopened_weak = Arc::downgrade(&reopened);
+    reopened.close().await;
+    drop(reopened);
+    assert!(reopened_weak.upgrade().is_none());
+    assert_no_kernel_references(&index_path);
+}
+
+#[tokio::test]
+async fn spawned_indexing_task_owns_root_until_work_finishes_then_releases_it() {
+    let test_root = TestRoot::new();
+    let index_path = test_root.index_path();
+    let index = create_index(
+        &index_path,
+        meta(),
+        &schema(),
+        &Vec::new(),
+        11,
+        true,
+        Some(1),
+    )
+    .await
+    .expect("create index");
+
+    let large_text = "g107-lifecycle-token ".repeat(50_000);
+    index
+        .index_document(document(&large_text), FileType::None)
+        .await;
+    let index_weak = Arc::downgrade(&index);
+    drop(index);
+
+    assert!(
+        index_weak.upgrade().is_some(),
+        "spawned indexing work lost its root owner before completing"
+    );
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if index_weak.upgrade().is_none() && kernel_references(&index_path).is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("index task did not release its root after completing");
+    assert_no_kernel_references(&index_path);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelled_commit_releases_child_task_root_owners() {
+    let test_root = TestRoot::new();
+    let index_path = test_root.index_path();
+    let index = create_index(
+        &index_path,
+        meta(),
+        &schema(),
+        &Vec::new(),
+        11,
+        true,
+        Some(2),
+    )
+    .await
+    .expect("create two-shard index");
+    for doc_id in 0..100_000 {
+        index
+            .index_document(
+                document(&format!("cancel commit document {doc_id}")),
+                FileType::None,
+            )
+            .await;
+    }
+    wait_for_pending_indexing(&index).await;
+    assert_eq!(index.read().await.indexed_doc_count().await, 100_000);
+
+    let index_weak = Arc::downgrade(&index);
+    let commit_root = Arc::clone(&index);
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let commit_task = tokio::spawn(async move {
+        let _ = started_tx.send(());
+        commit_root.commit().await;
+    });
+    started_rx.await.expect("commit task entered");
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    assert!(
+        !commit_task.is_finished(),
+        "commit completed before the cancellation observation point"
+    );
+    commit_task.abort();
+    assert!(commit_task.await.unwrap_err().is_cancelled());
+    drop(index);
+
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if index_weak.upgrade().is_none() && kernel_references(&index_path).is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("cancelled commit children retained the root or its files");
+}

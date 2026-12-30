@@ -1642,7 +1642,6 @@ pub struct Shard {
     pub(crate) word_segmentation_option: Option<WordSegmentationTM>,
 
     pub(crate) shard_number: usize,
-    pub(crate) index_option: Option<Arc<RwLock<Index>>>,
     pub(crate) stemmer: Option<Stemmer>,
 
     pub(crate) stop_words: AHashSet<String>,
@@ -2397,12 +2396,6 @@ pub(crate) async fn create_index_root(
 
             let index_arc = Arc::new(RwLock::new(index));
 
-            if serialize_schema {
-                for shard in index_arc.write().await.shard_vec.iter() {
-                    shard.write().await.index_option = Some(index_arc.clone());
-                }
-            }
-
             Ok(index_arc)
         }
         Err(e) => {
@@ -2786,7 +2779,6 @@ pub(crate) fn create_shard(
                 word_segmentation_option,
 
                 shard_number,
-                index_option: None,
                 stemmer,
                 stop_words,
                 frequent_words,
@@ -3922,8 +3914,6 @@ pub async fn open_index(index_path: &Path) -> Result<IndexArc, String> {
 
                             for shard_handle in shard_handle_vec {
                                 let shard_arc = shard_handle.await.unwrap();
-                                shard_arc.write().await.index_option = Some(index_arc.clone());
-
                                 shard_arc.write().await.quantization =
                                     index_arc.read().await.quantization;
                                 shard_arc.write().await.shard_number =
@@ -5204,9 +5194,10 @@ impl IndexDocument for IndexArc {
         *docid_global += 1;
         drop(docid_global);
 
+        let root_index = self.clone();
         INDEX_RUNTIME.handle().spawn(async move {
             shard_arc
-                .index_document_shard(document, file, docid_global_clone)
+                .index_document_shard(document, file, docid_global_clone, &root_index)
                 .await;
             drop(permit);
         });
@@ -5218,7 +5209,13 @@ impl IndexDocument for IndexArc {
 pub(crate) trait IndexDocumentShard {
     /// Indexes a single document
     /// May block, if the threshold of documents indexed in parallel is exceeded.
-    async fn index_document_shard(&self, document: Document, file: FileType, docid_global: usize);
+    async fn index_document_shard(
+        &self,
+        document: Document,
+        file: FileType,
+        docid_global: usize,
+        root_index: &IndexArc,
+    );
 }
 
 /// Recursively extract strings from a serde_json::Value and append them to a vector of Strings.
@@ -5243,7 +5240,13 @@ pub(crate) fn object_values_to_string_vec_recursive(value: &Value, out: &mut Vec
 impl IndexDocumentShard for ShardArc {
     /// Index document
     /// May block, if the threshold of documents indexed in parallel is exceeded.
-    async fn index_document_shard(&self, document: Document, file: FileType, docid_global: usize) {
+    async fn index_document_shard(
+        &self,
+        document: Document,
+        file: FileType,
+        docid_global: usize,
+        root_index: &IndexArc,
+    ) {
         let shard_arc_clone = self.clone();
         let shard_ref = self.read().await;
         let schema = shard_ref.indexed_schema_vec.clone();
@@ -5289,6 +5292,14 @@ impl IndexDocumentShard for ShardArc {
                 };
 
                 let mut query_type_mut = QueryType::Union;
+                let completion_state = {
+                    let root = root_index.read().await;
+                    if let Some(completion) = root.completion_option.as_ref() {
+                        (root.max_completion_entries, completion.read().await.len())
+                    } else {
+                        (0, 0)
+                    }
+                };
 
                 tokenizer(
                     &shard_ref2,
@@ -5301,6 +5312,7 @@ impl IndexDocumentShard for ShardArc {
                     token_per_field_max,
                     MAX_POSITIONS_PER_TERM,
                     false,
+                    completion_state,
                     &mut query_type_mut,
                     ngram_indexing,
                     schema_field.indexed_field_id,
@@ -5396,7 +5408,7 @@ impl IndexDocumentShard for ShardArc {
         };
 
         shard_arc_clone
-            .index_document_shard_2(document_item, file, docid_global)
+            .index_document_shard_2(document_item, file, docid_global, root_index)
             .await;
     }
 }
@@ -5408,6 +5420,7 @@ pub(crate) trait IndexDocumentShard2 {
         document_item: DocumentItem,
         file: FileType,
         docid_global: usize,
+        root_index: &IndexArc,
     );
 }
 
@@ -5417,6 +5430,7 @@ impl IndexDocumentShard2 for ShardArc {
         document_item: DocumentItem,
         file: FileType,
         docid_global: usize,
+        root_index: &IndexArc,
     ) {
         let mut shard_mut = self.write().await;
 
@@ -5427,16 +5441,18 @@ impl IndexDocumentShard2 for ShardArc {
         let do_commit = shard_mut.block_id != docid_local >> 16;
         if do_commit {
             if shard_mut.is_vector_indexing {
-                shard_mut.commit_vector_shard().await;
+                shard_mut.commit_vector_shard(root_index).await;
             }
-            shard_mut.commit_lexical_shard(docid_local).await;
+            shard_mut
+                .commit_lexical_shard(docid_local, root_index)
+                .await;
 
             shard_mut.block_id = docid_local >> 16;
         }
 
         if shard_mut.is_vector_indexing {
             shard_mut
-                .index_vector_shard(docid_local, &document_item.document)
+                .index_vector_shard(docid_local, &document_item.document, root_index)
                 .await;
         }
 
