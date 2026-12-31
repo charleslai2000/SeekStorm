@@ -450,3 +450,45 @@ async fn cancelled_commit_releases_child_task_root_owners() {
     .await
     .expect("cancelled commit children retained the root or its files");
 }
+
+#[tokio::test]
+async fn checked_retirement_preserves_other_shard_and_reopens() {
+    let root = TestRoot::new();
+    let path = root.index_path();
+    let index = create_index(&path, meta(), &schema(), &Vec::new(), 11, true, Some(2))
+        .await
+        .unwrap();
+    for text in ["amber", "bronze", "silver", "gold"] {
+        index.index_document(document(text), FileType::None).await;
+    }
+    wait_for_pending_indexing(&index).await;
+    index.commit().await;
+    let read = index.read().await;
+    let mut initial = Vec::new();
+    for id in 0..4 {
+        initial.push(
+            read.get_document(id, false, &None, &Default::default(), &[])
+                .await
+                .unwrap(),
+        );
+    }
+    assert!(read.try_delete_documents(&[0, usize::MAX]).await.is_err());
+    assert_eq!(read.try_delete_documents(&[3, 3]).await.unwrap(), 1);
+    assert_eq!(read.try_delete_documents(&[3]).await.unwrap(), 0);
+    assert_eq!(read.current_doc_count().await, 3);
+    drop(read);
+    drop(index);
+    let reopened = open_index(&path).await.unwrap();
+    let read = reopened.read().await;
+    assert_eq!(read.current_doc_count().await, 3);
+    for (id, expected) in initial.into_iter().enumerate() {
+        let doc = read
+            .get_document(id, false, &None, &Default::default(), &[])
+            .await;
+        if id == 3 {
+            assert!(doc.is_err());
+        } else {
+            assert_eq!(doc.unwrap(), expected);
+        }
+    }
+}
