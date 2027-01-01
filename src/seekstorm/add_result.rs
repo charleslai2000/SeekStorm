@@ -1,5 +1,5 @@
 use ahash::AHashSet;
-use smallvec::{SmallVec, smallvec};
+use smallvec::SmallVec;
 use std::cmp::Ordering;
 
 use crate::{
@@ -10,7 +10,7 @@ use crate::{
         SPEEDUP_FLAG, STOP_BIT, Shard, get_document_length_compressed_mmap,
     },
     min_heap,
-    search::{FilterSparse, Ranges, ResultType, SearchResult},
+    search::{FilterSparse, Ranges, ResultType, SearchResultObject},
     utils::{
         read_f32, read_f64, read_i8, read_i16, read_i32, read_i64, read_u8, read_u16, read_u32,
         read_u64,
@@ -58,14 +58,22 @@ pub(crate) fn get_next_position_singlefield(plo: &mut NonUniquePostingListObject
     }
 }
 
+/// Index of the current position within the embedded positions of all fields: skips the positions of all previous fields.
+/// Positions are embedded for a maximum of three fields, therefore no loop over the previous fields is required.
+#[inline(always)]
+pub(crate) fn embedded_position_index(plo: &NonUniquePostingListObjectQuery) -> usize {
+    plo.p_pos as usize
+        + match plo.p_field {
+            0 => 0,
+            1 => plo.field_vec[0].1,
+            _ => plo.field_vec[0].1 + plo.field_vec[1].1,
+        }
+}
+
 #[inline(always)]
 pub(crate) fn get_next_position_multifield(plo: &mut NonUniquePostingListObjectQuery) -> u32 {
     if plo.is_embedded {
-        return plo.embedded_positions[if plo.p_field == 0 {
-            plo.p_pos as usize
-        } else {
-            plo.field_vec[plo.p_field - 1].1 + plo.p_pos as usize
-        }];
+        return plo.embedded_positions[embedded_position_index(plo)];
     }
 
     if (plo.byte_array[plo.positions_pointer] & STOP_BIT) != 0 {
@@ -92,19 +100,21 @@ pub(crate) fn get_next_position_multifield(plo: &mut NonUniquePostingListObjectQ
 /// BM25 is default baseline in IR academics, but exhibits inferior relevance for practical use
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-pub(crate) fn add_result_singleterm_multifield(
+pub(crate) fn add_result_singleterm_multifield<'a>(
     shard: &Shard,
     docid: usize,
     result_count: &mut i32,
-    search_result: &mut SearchResult,
+    search_result: &mut SearchResultObject,
 
     top_k: usize,
     result_type: &ResultType,
     field_filter_set: &AHashSet<u16>,
     facet_filter: &[FilterSparse],
 
-    plo_single: &PostingListObjectSingle,
+    non_unique_query_list: &mut [NonUniquePostingListObjectQuery<'a>],
+    plo_single: &PostingListObjectSingle<'a>,
     not_query_list: &mut [PostingListObjectQuery],
+    phrase_query: bool,
     block_score: f32,
 ) {
     if shard.indexed_field_vec.len() == 1 {
@@ -117,8 +127,10 @@ pub(crate) fn add_result_singleterm_multifield(
             result_type,
             field_filter_set,
             facet_filter,
+            non_unique_query_list,
             plo_single,
             not_query_list,
+            phrase_query,
             block_score,
         );
         return;
@@ -223,6 +235,17 @@ pub(crate) fn add_result_singleterm_multifield(
                 }
             }
 
+            if phrase_query
+                && !phrase_match_singleterm_multifield(
+                    shard,
+                    plo_single,
+                    non_unique_query_list,
+                    field_filter_set,
+                )
+            {
+                return;
+            }
+
             facet_count(shard, search_result, docid);
 
             *result_count += 1;
@@ -286,6 +309,17 @@ pub(crate) fn add_result_singleterm_multifield(
                 }
             }
 
+            if phrase_query
+                && !phrase_match_singleterm_multifield(
+                    shard,
+                    plo_single,
+                    non_unique_query_list,
+                    field_filter_set,
+                )
+            {
+                return;
+            }
+
             facet_count(shard, search_result, docid);
 
             *result_count += 1;
@@ -326,6 +360,26 @@ pub(crate) fn add_result_singleterm_multifield(
         0.0
     };
 
+    if phrase_query && result_type == &ResultType::Topk {
+        if SPEEDUP_FLAG
+            && search_result.topk_candidates.result_sort.is_empty()
+            && !search_result.topk_candidates.empty_query
+            && search_result.topk_candidates.current_heap_size >= top_k
+            && bm25f <= search_result.topk_candidates._elements[0].score
+        {
+            return;
+        }
+
+        if !phrase_match_singleterm_multifield(
+            shard,
+            plo_single,
+            non_unique_query_list,
+            field_filter_set,
+        ) {
+            return;
+        }
+    }
+
     search_result.topk_candidates.add_topk(
         min_heap::Result {
             doc_id: docid,
@@ -335,6 +389,183 @@ pub(crate) fn add_result_singleterm_multifield(
         },
         top_k,
     );
+}
+
+/// Phrase check for a phrase that consists of a single unique, repeated term, e.g. "the the".
+/// Returns true if the positions of the term within the document match the phrase in at least one of the fields selected by the field filter.
+/// Not inlined, to keep the hot loops in single_docid small for all queries which are not phrase queries.
+#[inline(never)]
+fn phrase_match_singleterm_multifield<'a>(
+    shard: &Shard,
+    plo_single: &PostingListObjectSingle<'a>,
+    non_unique_query_list: &mut [NonUniquePostingListObjectQuery<'a>],
+    field_filter_set: &AHashSet<u16>,
+) -> bool {
+    let mut is_embedded = false;
+    let mut embedded_positions = [0u32; 4];
+    let mut positions_pointer = 0;
+    let mut field_vec: SmallVec<[(u16, usize); 2]> = SmallVec::new();
+    let mut field_vec_ngram1: SmallVec<[(u16, usize); 2]> = SmallVec::new();
+    let mut field_vec_ngram2: SmallVec<[(u16, usize); 2]> = SmallVec::new();
+    let mut field_vec_ngram3: SmallVec<[(u16, usize); 2]> = SmallVec::new();
+
+    decode_positions_singleterm_multifield_phrase(
+        shard,
+        plo_single,
+        &mut is_embedded,
+        &mut embedded_positions,
+        &mut field_vec,
+        &mut field_vec_ngram1,
+        &mut field_vec_ngram2,
+        &mut field_vec_ngram3,
+        &mut positions_pointer,
+    );
+
+    if !field_vec.iter().any(|field| {
+        field.1 >= non_unique_query_list.len()
+            && (field_filter_set.is_empty() || field_filter_set.contains(&field.0))
+    }) {
+        return false;
+    }
+
+    let mut phrasematch_count = 0;
+    for plo in non_unique_query_list.iter_mut() {
+        plo.byte_array = plo_single.byte_array;
+        plo.positions_pointer = positions_pointer;
+        plo.is_embedded = is_embedded;
+        plo.embedded_positions = embedded_positions;
+        plo.field_vec.clone_from(&field_vec);
+        plo.p_pos = 0;
+        plo.p_field = 0;
+    }
+
+    'main: for i in 0..shard.indexed_field_vec.len() as u16 {
+        for plo in non_unique_query_list.iter_mut() {
+            while plo.field_vec[plo.p_field].0 < i {
+                if !plo.is_embedded {
+                    for _ in plo.p_pos..plo.field_vec[plo.p_field].1 as i32 {
+                        get_next_position_multifield(plo);
+                    }
+                }
+                if plo.p_field < plo.field_vec.len() - 1 {
+                    plo.p_field += 1;
+                    plo.p_pos = 0;
+                } else {
+                    break 'main;
+                }
+            }
+            if plo.field_vec[plo.p_field].0 > i {
+                continue 'main;
+            }
+        }
+
+        if !field_filter_set.is_empty() && !field_filter_set.contains(&i) {
+            continue;
+        }
+
+        for plo in non_unique_query_list.iter_mut() {
+            plo.p_pos = 0;
+            plo.positions_count = plo.field_vec[plo.p_field].1 as u32;
+            plo.pos = get_next_position_multifield(plo);
+        }
+
+        non_unique_query_list
+            .sort_unstable_by(|x, y| x.positions_count.partial_cmp(&y.positions_count).unwrap());
+
+        let t1 = 0;
+        let mut t2 = 1;
+        let mut pos1 = non_unique_query_list[t1].pos;
+        let mut pos2 = non_unique_query_list[t2].pos;
+
+        loop {
+            match (pos1 + non_unique_query_list[t2].term_index_nonunique as u32)
+                .cmp(&(pos2 + non_unique_query_list[t1].term_index_nonunique as u32))
+            {
+                Ordering::Less => {
+                    if t2 > 1 {
+                        t2 = 1;
+                        pos2 = non_unique_query_list[t2].pos;
+                    }
+
+                    non_unique_query_list[t1].p_pos += 1;
+                    if non_unique_query_list[t1].p_pos
+                        == non_unique_query_list[t1].positions_count as i32
+                    {
+                        if (i as usize) < shard.indexed_field_vec.len() - 1 {
+                            for item in non_unique_query_list.iter_mut().skip(1) {
+                                item.p_pos += 1
+                            }
+                        }
+                        break;
+                    }
+                    pos1 += get_next_position_multifield(&mut non_unique_query_list[t1]) + 1;
+                }
+                Ordering::Greater => {
+                    non_unique_query_list[t2].p_pos += 1;
+                    if non_unique_query_list[t2].p_pos
+                        == non_unique_query_list[t2].positions_count as i32
+                    {
+                        if (i as usize) < shard.indexed_field_vec.len() - 1 {
+                            for (j, item) in non_unique_query_list.iter_mut().enumerate() {
+                                if j != t2 {
+                                    item.p_pos += 1
+                                }
+                            }
+                        }
+                        break;
+                    }
+                    pos2 = non_unique_query_list[t2].pos
+                        + get_next_position_multifield(&mut non_unique_query_list[t2])
+                        + 1;
+                    non_unique_query_list[t2].pos = pos2;
+                }
+                Ordering::Equal => {
+                    if t2 + 1 < non_unique_query_list.len() {
+                        t2 += 1;
+                        pos2 = non_unique_query_list[t2].pos;
+                        continue;
+                    }
+
+                    phrasematch_count += 1;
+                    if phrasematch_count >= 1 {
+                        break 'main;
+                    }
+
+                    t2 = 1;
+                    non_unique_query_list[t1].p_pos += 1;
+                    if non_unique_query_list[t1].p_pos
+                        == non_unique_query_list[t1].positions_count as i32
+                    {
+                        if (i as usize) < shard.indexed_field_vec.len() - 1 {
+                            for item in non_unique_query_list.iter_mut().skip(1) {
+                                item.p_pos += 1
+                            }
+                        }
+                        break;
+                    }
+                    non_unique_query_list[t2].p_pos += 1;
+                    if non_unique_query_list[t2].p_pos
+                        == non_unique_query_list[t2].positions_count as i32
+                    {
+                        if (i as usize) < shard.indexed_field_vec.len() - 1 {
+                            for item in non_unique_query_list.iter_mut().skip(2) {
+                                item.p_pos += 1
+                            }
+                        }
+                        break;
+                    }
+
+                    pos1 += get_next_position_multifield(&mut non_unique_query_list[t1]) + 1;
+                    pos2 = non_unique_query_list[t2].pos
+                        + get_next_position_multifield(&mut non_unique_query_list[t2])
+                        + 1;
+                    non_unique_query_list[t2].pos = pos2;
+                }
+            }
+        }
+    }
+
+    phrasematch_count > 0
 }
 
 #[inline]
@@ -459,12 +690,12 @@ pub(crate) fn is_facet_filter(index: &Shard, facet_filter: &[FilterSparse], doci
                 }
             }
 
-            FilterSparse::Point(point, distance_range, unit, range) => {
+            FilterSparse::Point(point, distance_range, unit, ranges) => {
                 let morton_code = read_u64(
                     &index.facets_file_mmap,
                     (index.facets_size_sum * docid) + facet.offset,
                 );
-                if range.contains(&morton_code) {
+                if ranges.iter().any(|range| range.contains(&morton_code)) {
                     if !distance_range.contains(&euclidian_distance(
                         point,
                         &decode_morton_2_d(morton_code),
@@ -484,7 +715,7 @@ pub(crate) fn is_facet_filter(index: &Shard, facet_filter: &[FilterSparse], doci
 }
 
 #[inline]
-pub(crate) fn facet_count(shard: &Shard, search_result: &mut SearchResult, docid: usize) {
+pub(crate) fn facet_count(shard: &Shard, search_result: &mut SearchResultObject, docid: usize) {
     if !search_result.query_facets.is_empty() && !search_result.skip_facet_count {
         for (i, facet) in shard.facets.iter().enumerate() {
             if search_result.query_facets[i].length == 0 {
@@ -497,7 +728,7 @@ pub(crate) fn facet_count(shard: &Shard, search_result: &mut SearchResult, docid
                         shard.facets_file_mmap[(shard.facets_size_sum * docid) + facet.offset];
                     ranges
                         .binary_search_by_key(&facet_value, |range| range.1)
-                        .map_or_else(|idx| idx as u16 - 1, |idx| idx as u16)
+                        .map_or_else(|idx| idx.saturating_sub(1) as u16, |idx| idx as u16)
                         as u32
                 }
                 Ranges::U16(_range_type, ranges) => {
@@ -507,7 +738,7 @@ pub(crate) fn facet_count(shard: &Shard, search_result: &mut SearchResult, docid
                     );
                     ranges
                         .binary_search_by_key(&facet_value, |range| range.1)
-                        .map_or_else(|idx| idx as u16 - 1, |idx| idx as u16)
+                        .map_or_else(|idx| idx.saturating_sub(1) as u16, |idx| idx as u16)
                         as u32
                 }
                 Ranges::U32(_range_type, ranges) => {
@@ -517,7 +748,7 @@ pub(crate) fn facet_count(shard: &Shard, search_result: &mut SearchResult, docid
                     );
                     ranges
                         .binary_search_by_key(&facet_value, |range| range.1)
-                        .map_or_else(|idx| idx as u16 - 1, |idx| idx as u16)
+                        .map_or_else(|idx| idx.saturating_sub(1) as u16, |idx| idx as u16)
                         as u32
                 }
                 Ranges::U64(_range_type, ranges) => {
@@ -527,7 +758,7 @@ pub(crate) fn facet_count(shard: &Shard, search_result: &mut SearchResult, docid
                     );
                     ranges
                         .binary_search_by_key(&facet_value, |range| range.1)
-                        .map_or_else(|idx| idx as u16 - 1, |idx| idx as u16)
+                        .map_or_else(|idx| idx.saturating_sub(1) as u16, |idx| idx as u16)
                         as u32
                 }
                 Ranges::I8(_range_type, ranges) => {
@@ -537,7 +768,7 @@ pub(crate) fn facet_count(shard: &Shard, search_result: &mut SearchResult, docid
                     );
                     ranges
                         .binary_search_by_key(&facet_value, |range| range.1)
-                        .map_or_else(|idx| idx as u16 - 1, |idx| idx as u16)
+                        .map_or_else(|idx| idx.saturating_sub(1) as u16, |idx| idx as u16)
                         as u32
                 }
                 Ranges::I16(_range_type, ranges) => {
@@ -547,7 +778,7 @@ pub(crate) fn facet_count(shard: &Shard, search_result: &mut SearchResult, docid
                     );
                     ranges
                         .binary_search_by_key(&facet_value, |range| range.1)
-                        .map_or_else(|idx| idx as u16 - 1, |idx| idx as u16)
+                        .map_or_else(|idx| idx.saturating_sub(1) as u16, |idx| idx as u16)
                         as u32
                 }
                 Ranges::I32(_range_type, ranges) => {
@@ -557,7 +788,7 @@ pub(crate) fn facet_count(shard: &Shard, search_result: &mut SearchResult, docid
                     );
                     ranges
                         .binary_search_by_key(&facet_value, |range| range.1)
-                        .map_or_else(|idx| idx as u16 - 1, |idx| idx as u16)
+                        .map_or_else(|idx| idx.saturating_sub(1) as u16, |idx| idx as u16)
                         as u32
                 }
 
@@ -568,7 +799,7 @@ pub(crate) fn facet_count(shard: &Shard, search_result: &mut SearchResult, docid
                     );
                     ranges
                         .binary_search_by_key(&facet_value, |range| range.1)
-                        .map_or_else(|idx| idx as u16 - 1, |idx| idx as u16)
+                        .map_or_else(|idx| idx.saturating_sub(1) as u16, |idx| idx as u16)
                         as u32
                 }
                 Ranges::Timestamp(_range_type, ranges) => {
@@ -578,7 +809,7 @@ pub(crate) fn facet_count(shard: &Shard, search_result: &mut SearchResult, docid
                     );
                     ranges
                         .binary_search_by_key(&facet_value, |range| range.1)
-                        .map_or_else(|idx| idx as u16 - 1, |idx| idx as u16)
+                        .map_or_else(|idx| idx.saturating_sub(1) as u16, |idx| idx as u16)
                         as u32
                 }
                 Ranges::F32(_range_type, ranges) => {
@@ -588,7 +819,7 @@ pub(crate) fn facet_count(shard: &Shard, search_result: &mut SearchResult, docid
                     );
                     ranges
                         .binary_search_by(|range| range.1.partial_cmp(&facet_value).unwrap())
-                        .map_or_else(|idx| idx as u16 - 1, |idx| idx as u16)
+                        .map_or_else(|idx| idx.saturating_sub(1) as u16, |idx| idx as u16)
                         as u32
                 }
                 Ranges::F64(_range_type, ranges) => {
@@ -598,7 +829,7 @@ pub(crate) fn facet_count(shard: &Shard, search_result: &mut SearchResult, docid
                     );
                     ranges
                         .binary_search_by(|range| range.1.partial_cmp(&facet_value).unwrap())
-                        .map_or_else(|idx| idx as u16 - 1, |idx| idx as u16)
+                        .map_or_else(|idx| idx.saturating_sub(1) as u16, |idx| idx as u16)
                         as u32
                 }
 
@@ -613,7 +844,7 @@ pub(crate) fn facet_count(shard: &Shard, search_result: &mut SearchResult, docid
                         .binary_search_by(|range| {
                             range.1.partial_cmp(&facet_value_distance).unwrap()
                         })
-                        .map_or_else(|idx| idx as u16 - 1, |idx| idx as u16)
+                        .map_or_else(|idx| idx.saturating_sub(1) as u16, |idx| idx as u16)
                         as u32
                 }
 
@@ -644,18 +875,20 @@ pub(crate) fn facet_count(shard: &Shard, search_result: &mut SearchResult, docid
 
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-pub(crate) fn add_result_singleterm_singlefield(
+pub(crate) fn add_result_singleterm_singlefield<'a>(
     shard: &Shard,
     docid: usize,
     result_count: &mut i32,
-    search_result: &mut SearchResult,
+    search_result: &mut SearchResultObject,
     top_k: usize,
     result_type: &ResultType,
     field_filter_set: &AHashSet<u16>,
     facet_filter: &[FilterSparse],
 
-    plo_single: &PostingListObjectSingle,
+    non_unique_query_list: &mut [NonUniquePostingListObjectQuery<'a>],
+    plo_single: &PostingListObjectSingle<'a>,
     not_query_list: &mut [PostingListObjectQuery],
+    phrase_query: bool,
     block_score: f32,
 ) {
     if !shard.delete_hashset.is_empty() && shard.delete_hashset.contains(&docid) {
@@ -756,6 +989,13 @@ pub(crate) fn add_result_singleterm_singlefield(
                     }
                 }
             }
+
+            if phrase_query
+                && !phrase_match_singleterm_singlefield(plo_single, non_unique_query_list)
+            {
+                return;
+            }
+
             facet_count(shard, search_result, docid);
 
             *result_count += 1;
@@ -814,6 +1054,12 @@ pub(crate) fn add_result_singleterm_singlefield(
                 }
             }
 
+            if phrase_query
+                && !phrase_match_singleterm_singlefield(plo_single, non_unique_query_list)
+            {
+                return;
+            }
+
             facet_count(shard, search_result, docid);
 
             *result_count += 1;
@@ -853,6 +1099,21 @@ pub(crate) fn add_result_singleterm_singlefield(
         0.0
     };
 
+    if phrase_query && result_type == &ResultType::Topk {
+        if SPEEDUP_FLAG
+            && search_result.topk_candidates.result_sort.is_empty()
+            && !search_result.topk_candidates.empty_query
+            && search_result.topk_candidates.current_heap_size >= top_k
+            && bm25f <= search_result.topk_candidates._elements[0].score
+        {
+            return;
+        }
+
+        if !phrase_match_singleterm_singlefield(plo_single, non_unique_query_list) {
+            return;
+        }
+    }
+
     search_result.topk_candidates.add_topk(
         min_heap::Result {
             doc_id: docid,
@@ -862,6 +1123,127 @@ pub(crate) fn add_result_singleterm_singlefield(
         },
         top_k,
     );
+}
+
+/// Phrase check for a phrase that consists of a single unique, repeated term, e.g. "the the".
+/// Returns true if the positions of the term within the document match the phrase.
+/// Not inlined, to keep the hot loops in single_docid small for all queries which are not phrase queries.
+#[inline(never)]
+fn phrase_match_singleterm_singlefield<'a>(
+    plo_single: &PostingListObjectSingle<'a>,
+    non_unique_query_list: &mut [NonUniquePostingListObjectQuery<'a>],
+) -> bool {
+    let mut tf_ngram1 = 0;
+    let mut tf_ngram2 = 0;
+    let mut tf_ngram3 = 0;
+    let mut positions_count = 0;
+    let mut is_embedded = false;
+    let mut embedded_positions = [0u32; 4];
+    let mut positions_pointer = 0;
+    decode_positions_singleterm_singlefield_phrase(
+        plo_single,
+        true,
+        &mut tf_ngram1,
+        &mut tf_ngram2,
+        &mut tf_ngram3,
+        &mut positions_count,
+        &mut is_embedded,
+        &mut embedded_positions,
+        &mut positions_pointer,
+    );
+
+    if (positions_count as usize) < non_unique_query_list.len() {
+        return false;
+    }
+
+    let mut phrasematch_count = 0;
+
+    for plo in non_unique_query_list.iter_mut() {
+        plo.p_pos = 0;
+
+        plo.byte_array = plo_single.byte_array;
+        plo.positions_pointer = positions_pointer as usize;
+        plo.positions_count = positions_count;
+        plo.is_embedded = is_embedded;
+        plo.embedded_positions = embedded_positions;
+
+        plo.pos = get_next_position_singlefield(plo);
+    }
+
+    non_unique_query_list
+        .sort_unstable_by(|x, y| x.positions_count.partial_cmp(&y.positions_count).unwrap());
+
+    let t1 = 0;
+    let mut t2 = 1;
+    let mut pos1 = non_unique_query_list[t1].pos;
+    let mut pos2 = non_unique_query_list[t2].pos;
+
+    loop {
+        match (pos1 + non_unique_query_list[t2].term_index_nonunique as u32)
+            .cmp(&(pos2 + non_unique_query_list[t1].term_index_nonunique as u32))
+        {
+            Ordering::Less => {
+                if t2 > 1 {
+                    t2 = 1;
+                    pos2 = non_unique_query_list[t2].pos;
+                }
+
+                non_unique_query_list[t1].p_pos += 1;
+                if non_unique_query_list[t1].p_pos
+                    == non_unique_query_list[t1].positions_count as i32
+                {
+                    break;
+                }
+                pos1 += get_next_position_singlefield(&mut non_unique_query_list[t1]) + 1;
+            }
+            Ordering::Greater => {
+                non_unique_query_list[t2].p_pos += 1;
+                if non_unique_query_list[t2].p_pos
+                    == non_unique_query_list[t2].positions_count as i32
+                {
+                    break;
+                }
+                pos2 = non_unique_query_list[t2].pos
+                    + get_next_position_singlefield(&mut non_unique_query_list[t2])
+                    + 1;
+                non_unique_query_list[t2].pos = pos2;
+            }
+            Ordering::Equal => {
+                if t2 + 1 < non_unique_query_list.len() {
+                    t2 += 1;
+                    pos2 = non_unique_query_list[t2].pos;
+                    continue;
+                }
+
+                phrasematch_count += 1;
+                if phrasematch_count >= 1 {
+                    break;
+                }
+
+                t2 = 1;
+                non_unique_query_list[t1].p_pos += 1;
+                if non_unique_query_list[t1].p_pos
+                    == non_unique_query_list[t1].positions_count as i32
+                {
+                    break;
+                }
+                non_unique_query_list[t2].p_pos += 1;
+                if non_unique_query_list[t2].p_pos
+                    == non_unique_query_list[t2].positions_count as i32
+                {
+                    break;
+                }
+
+                pos1 += get_next_position_singlefield(&mut non_unique_query_list[t1]) + 1;
+                pos2 = non_unique_query_list[t2].pos
+                    + get_next_position_singlefield(&mut non_unique_query_list[t2])
+                    + 1;
+                non_unique_query_list[t2].pos = pos2;
+            }
+        }
+    }
+
+    phrasematch_count > 0
 }
 
 #[inline(always)]
@@ -879,7 +1261,7 @@ pub(crate) fn get_bm25f_singleterm_multifield(
 
     if shard.indexed_field_vec.len() == 1 {
         let bm25_component =
-            shard.bm25_component_cache[if shard.meta.access_type == AccessType::Mmap {
+            shard.bm25_component_cache[if shard.index_config.access_type == AccessType::Mmap {
                 get_document_length_compressed_mmap(shard, 0, block_id, docid & 0b11111111_11111111)
             } else {
                 shard.level_index[block_id].document_length_compressed_array[0]
@@ -915,13 +1297,13 @@ pub(crate) fn get_bm25f_singleterm_multifield(
             }
         }
     } else if plo_single.ngram_type == NgramType::SingleTerm
-        || shard.meta.lexical_similarity == LexicalSimilarity::Bm25fProximity
+        || shard.index_config.lexical_similarity == LexicalSimilarity::Bm25fProximity
     {
         for field in field_vec.iter() {
             let field_id = field.0 as usize;
 
             let bm25_component =
-                shard.bm25_component_cache[if shard.meta.access_type == AccessType::Mmap {
+                shard.bm25_component_cache[if shard.index_config.access_type == AccessType::Mmap {
                     get_document_length_compressed_mmap(
                         shard,
                         field_id,
@@ -947,7 +1329,7 @@ pub(crate) fn get_bm25f_singleterm_multifield(
             let field_id = field.0 as usize;
 
             let bm25_component =
-                shard.bm25_component_cache[if shard.meta.access_type == AccessType::Mmap {
+                shard.bm25_component_cache[if shard.index_config.access_type == AccessType::Mmap {
                     get_document_length_compressed_mmap(
                         shard,
                         field_id,
@@ -972,7 +1354,7 @@ pub(crate) fn get_bm25f_singleterm_multifield(
             let field_id = field.0 as usize;
 
             let bm25_component =
-                shard.bm25_component_cache[if shard.meta.access_type == AccessType::Mmap {
+                shard.bm25_component_cache[if shard.index_config.access_type == AccessType::Mmap {
                     get_document_length_compressed_mmap(
                         shard,
                         field_id,
@@ -997,7 +1379,7 @@ pub(crate) fn get_bm25f_singleterm_multifield(
             let field_id = field.0 as usize;
 
             let bm25_component =
-                shard.bm25_component_cache[if shard.meta.access_type == AccessType::Mmap {
+                shard.bm25_component_cache[if shard.index_config.access_type == AccessType::Mmap {
                     get_document_length_compressed_mmap(
                         shard,
                         field_id,
@@ -1022,7 +1404,7 @@ pub(crate) fn get_bm25f_singleterm_multifield(
             let field_id = field.0 as usize;
 
             let bm25_component =
-                shard.bm25_component_cache[if shard.meta.access_type == AccessType::Mmap {
+                shard.bm25_component_cache[if shard.index_config.access_type == AccessType::Mmap {
                     get_document_length_compressed_mmap(
                         shard,
                         field_id,
@@ -1047,7 +1429,7 @@ pub(crate) fn get_bm25f_singleterm_multifield(
             let field_id = field.0 as usize;
 
             let bm25_component =
-                shard.bm25_component_cache[if shard.meta.access_type == AccessType::Mmap {
+                shard.bm25_component_cache[if shard.index_config.access_type == AccessType::Mmap {
                     get_document_length_compressed_mmap(
                         shard,
                         field_id,
@@ -1087,7 +1469,7 @@ pub(crate) fn get_bm25f_singleterm_singlefield(
 
     if shard.indexed_field_vec.len() == 1 {
         let bm25_component =
-            shard.bm25_component_cache[if shard.meta.access_type == AccessType::Mmap {
+            shard.bm25_component_cache[if shard.index_config.access_type == AccessType::Mmap {
                 get_document_length_compressed_mmap(shard, 0, block_id, docid & 0b11111111_11111111)
             } else {
                 shard.level_index[block_id].document_length_compressed_array[0]
@@ -1124,7 +1506,7 @@ pub(crate) fn get_bm25f_singleterm_singlefield(
         let field_id = 0;
 
         let bm25_component =
-            shard.bm25_component_cache[if shard.meta.access_type == AccessType::Mmap {
+            shard.bm25_component_cache[if shard.index_config.access_type == AccessType::Mmap {
                 get_document_length_compressed_mmap(
                     shard,
                     field_id,
@@ -1178,7 +1560,7 @@ pub(crate) fn get_bm25f_multiterm_multifield(
 
     if shard.indexed_field_vec.len() == 1 {
         let bm25_component =
-            shard.bm25_component_cache[if shard.meta.access_type == AccessType::Mmap {
+            shard.bm25_component_cache[if shard.index_config.access_type == AccessType::Mmap {
                 get_document_length_compressed_mmap(shard, 0, block_id, docid & 0b11111111_11111111)
             } else {
                 shard.level_index[block_id].document_length_compressed_array[0]
@@ -1224,7 +1606,7 @@ pub(crate) fn get_bm25f_multiterm_multifield(
         }
     } else {
         let mut bm25_component_vec: SmallVec<[f32; 2]> =
-            smallvec![0.0; shard.indexed_field_vec.len()];
+            std::iter::repeat_n(0.0, shard.indexed_field_vec.len()).collect();
         for plo in query_list.iter() {
             if !plo.bm25_flag {
                 continue;
@@ -1236,7 +1618,7 @@ pub(crate) fn get_bm25f_multiterm_multifield(
                         let field_id = field.0 as usize;
                         if bm25_component_vec[field_id] == 0.0 {
                             bm25_component_vec[field_id] =
-                                shard.bm25_component_cache[if shard.meta.access_type
+                                shard.bm25_component_cache[if shard.index_config.access_type
                                     == AccessType::Mmap
                                 {
                                     get_document_length_compressed_mmap(
@@ -1266,7 +1648,7 @@ pub(crate) fn get_bm25f_multiterm_multifield(
                         let field_id = field.0 as usize;
                         if bm25_component_vec[field_id] == 0.0 {
                             bm25_component_vec[field_id] =
-                                shard.bm25_component_cache[if shard.meta.access_type
+                                shard.bm25_component_cache[if shard.index_config.access_type
                                     == AccessType::Mmap
                                 {
                                     get_document_length_compressed_mmap(
@@ -1297,7 +1679,7 @@ pub(crate) fn get_bm25f_multiterm_multifield(
                         let field_id = field.0 as usize;
                         if bm25_component_vec[field_id] == 0.0 {
                             bm25_component_vec[field_id] =
-                                shard.bm25_component_cache[if shard.meta.access_type
+                                shard.bm25_component_cache[if shard.index_config.access_type
                                     == AccessType::Mmap
                                 {
                                     get_document_length_compressed_mmap(
@@ -1329,7 +1711,7 @@ pub(crate) fn get_bm25f_multiterm_multifield(
                         let field_id = field.0 as usize;
                         if bm25_component_vec[field_id] == 0.0 {
                             bm25_component_vec[field_id] =
-                                shard.bm25_component_cache[if shard.meta.access_type
+                                shard.bm25_component_cache[if shard.index_config.access_type
                                     == AccessType::Mmap
                                 {
                                     get_document_length_compressed_mmap(
@@ -1360,7 +1742,7 @@ pub(crate) fn get_bm25f_multiterm_multifield(
                         let field_id = field.0 as usize;
                         if bm25_component_vec[field_id] == 0.0 {
                             bm25_component_vec[field_id] =
-                                shard.bm25_component_cache[if shard.meta.access_type
+                                shard.bm25_component_cache[if shard.index_config.access_type
                                     == AccessType::Mmap
                                 {
                                     get_document_length_compressed_mmap(
@@ -1391,7 +1773,7 @@ pub(crate) fn get_bm25f_multiterm_multifield(
                         let field_id = field.0 as usize;
                         if bm25_component_vec[field_id] == 0.0 {
                             bm25_component_vec[field_id] =
-                                shard.bm25_component_cache[if shard.meta.access_type
+                                shard.bm25_component_cache[if shard.index_config.access_type
                                     == AccessType::Mmap
                                 {
                                     get_document_length_compressed_mmap(
@@ -1434,7 +1816,9 @@ pub(crate) fn get_bm25f_multiterm_singlefield(
     let mut bm25f = 0.0;
     let block_id = docid >> 16;
 
-    let bm25_component = shard.bm25_component_cache[if shard.meta.access_type == AccessType::Mmap {
+    let bm25_component = shard.bm25_component_cache[if shard.index_config.access_type
+        == AccessType::Mmap
+    {
         get_document_length_compressed_mmap(shard, 0, block_id, docid & 0b11111111_11111111)
     } else {
         shard.level_index[block_id].document_length_compressed_array[0][docid & 0b11111111_11111111]
@@ -2032,6 +2416,159 @@ pub(crate) fn decode_positions_multiterm_multifield(
     false
 }
 
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+pub(crate) fn decode_positions_singleterm_singlefield_phrase(
+    plo: &PostingListObjectSingle,
+    phrase_query: bool,
+    tf_ngram1: &mut u32,
+    tf_ngram2: &mut u32,
+    tf_ngram3: &mut u32,
+    positions_count: &mut u32,
+    is_embedded: &mut bool,
+    embedded_positions: &mut [u32; 4],
+    positions_pointer: &mut u32,
+) -> bool {
+    let posting_pointer_size_sum = if (plo.p_docid as usize) < (plo.pointer_pivot_p_docid as usize)
+    {
+        plo.p_docid as u32 * 2
+    } else {
+        (plo.p_docid as u32) * 3 - plo.pointer_pivot_p_docid as u32
+    };
+
+    *positions_pointer = plo.rank_position_pointer_range + posting_pointer_size_sum;
+
+    let rank_position_pointer = if (plo.p_docid as usize) < (plo.pointer_pivot_p_docid as usize) {
+        read_u16(plo.byte_array, *positions_pointer as usize) as u32
+    } else {
+        read_u32(plo.byte_array, *positions_pointer as usize)
+    };
+
+    if (rank_position_pointer
+        & (if (plo.p_docid as usize) < (plo.pointer_pivot_p_docid as usize) {
+            0b10000000_00000000
+        } else {
+            0b10000000_00000000_00000000
+        }))
+        == 0
+    {
+        *is_embedded = false;
+
+        let pointer_value = if (plo.p_docid as usize) < (plo.pointer_pivot_p_docid as usize) {
+            rank_position_pointer & 0b01111111_11111111
+        } else {
+            rank_position_pointer & 0b01111111_11111111_11111111
+        } as usize;
+
+        *positions_pointer = plo.rank_position_pointer_range - pointer_value as u32;
+
+        match plo.ngram_type {
+            NgramType::SingleTerm => {}
+            NgramType::NgramFF | NgramType::NgramFR | NgramType::NgramRF => {
+                read_singlefield_value(&mut *tf_ngram1, plo.byte_array, positions_pointer);
+                read_singlefield_value(&mut *tf_ngram2, plo.byte_array, positions_pointer);
+            }
+            _ => {
+                read_singlefield_value(&mut *tf_ngram1, plo.byte_array, positions_pointer);
+                read_singlefield_value(&mut *tf_ngram2, plo.byte_array, positions_pointer);
+                read_singlefield_value(&mut *tf_ngram3, plo.byte_array, positions_pointer);
+            }
+        }
+
+        read_singlefield_value(positions_count, plo.byte_array, positions_pointer);
+    } else {
+        *is_embedded = true;
+
+        if (plo.p_docid as usize) < (plo.pointer_pivot_p_docid as usize) {
+            match rank_position_pointer >> 14 {
+                0b10 => {
+                    if phrase_query {
+                        *embedded_positions =
+                            [rank_position_pointer & 0b00111111_11111111, 0, 0, 0];
+                    };
+                    *positions_count = 1;
+                }
+                0b11 => {
+                    if phrase_query {
+                        *embedded_positions = [
+                            (rank_position_pointer >> 7) & 0b00000000_01111111,
+                            rank_position_pointer & 0b00000000_01111111,
+                            0,
+                            0,
+                        ];
+                    };
+                    *positions_count = 2;
+                }
+
+                _ => {
+                    if phrase_query {
+                        println!("unsupported 2 byte pointer embedded");
+                        *embedded_positions = [0, 0, 0, 0]
+                    };
+                    *positions_count = 0;
+                }
+            }
+        } else {
+            match (rank_position_pointer & 0b11111111_11111111_11111111) >> 21 {
+                0b100 => {
+                    if phrase_query {
+                        *embedded_positions = [
+                            rank_position_pointer & 0b00011111_11111111_11111111,
+                            0,
+                            0,
+                            0,
+                        ];
+                    };
+                    *positions_count = 1;
+                }
+                0b101 => {
+                    if phrase_query {
+                        *embedded_positions = [
+                            (rank_position_pointer >> 11) & 0b00000000_00000011_11111111,
+                            rank_position_pointer & 0b00000000_00000111_11111111,
+                            0,
+                            0,
+                        ];
+                    };
+                    *positions_count = 2;
+                }
+                0b110 => {
+                    if phrase_query {
+                        *embedded_positions = [
+                            (rank_position_pointer >> 14) & 0b00000000_00000000_01111111,
+                            (rank_position_pointer >> 7) & 0b00000000_00000000_01111111,
+                            rank_position_pointer & 0b00000000_00000000_01111111,
+                            0,
+                        ];
+                    };
+                    *positions_count = 3;
+                }
+                0b111 => {
+                    if phrase_query {
+                        *embedded_positions = [
+                            (rank_position_pointer >> 16) & 0b00000000_00000000_00011111,
+                            (rank_position_pointer >> 11) & 0b00000000_00000000_00011111,
+                            (rank_position_pointer >> 6) & 0b00000000_00000000_00011111,
+                            rank_position_pointer & 0b00000000_00000000_00111111,
+                        ];
+                    };
+                    *positions_count = 4;
+                }
+
+                _ => {
+                    if phrase_query {
+                        println!("unsupported 3 byte pointer embedded");
+                        *embedded_positions = [0, 0, 0, 0]
+                    };
+                    *positions_count = 0;
+                }
+            }
+        };
+    }
+
+    false
+}
+
 #[inline(always)]
 pub(crate) fn decode_positions_multiterm_singlefield(
     plo: &mut PostingListObjectQuery,
@@ -2580,6 +3117,325 @@ pub(crate) fn decode_positions_singleterm_multifield(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+pub(crate) fn decode_positions_singleterm_multifield_phrase(
+    shard: &Shard,
+    plo: &PostingListObjectSingle,
+    is_embedded: &mut bool,
+    embedded_positions: &mut [u32; 4],
+    field_vec: &mut SmallVec<[(u16, usize); 2]>,
+    field_vec_ngram1: &mut SmallVec<[(u16, usize); 2]>,
+    field_vec_ngram2: &mut SmallVec<[(u16, usize); 2]>,
+    field_vec_ngram3: &mut SmallVec<[(u16, usize); 2]>,
+    positions_pointer: &mut usize,
+) {
+    let posting_pointer_size_sum = if (plo.p_docid as usize) < plo.pointer_pivot_p_docid as usize {
+        plo.p_docid as u32 * 2
+    } else {
+        (plo.p_docid as u32) * 3 - plo.pointer_pivot_p_docid as u32
+    };
+
+    *positions_pointer = (plo.rank_position_pointer_range + posting_pointer_size_sum) as usize;
+
+    let rank_position_pointer = if plo.p_docid < plo.pointer_pivot_p_docid as i32 {
+        read_u16(plo.byte_array, *positions_pointer) as u32
+    } else {
+        read_u32(plo.byte_array, *positions_pointer)
+    };
+
+    if (rank_position_pointer
+        & (if plo.p_docid < plo.pointer_pivot_p_docid as i32 {
+            0b10000000_00000000
+        } else {
+            0b10000000_00000000_00000000
+        }))
+        == 0
+    {
+        *is_embedded = false;
+        let pointer_value = if plo.p_docid < plo.pointer_pivot_p_docid as i32 {
+            rank_position_pointer & 0b01111111_11111111
+        } else {
+            rank_position_pointer & 0b01111111_11111111_11111111
+        } as usize;
+
+        *positions_pointer = plo.rank_position_pointer_range as usize - pointer_value;
+
+        match plo.ngram_type {
+            NgramType::SingleTerm => {}
+            NgramType::NgramFF | NgramType::NgramFR | NgramType::NgramRF => {
+                read_multifield_vec(
+                    shard.indexed_field_vec.len(),
+                    shard.indexed_field_id_bits,
+                    shard.indexed_field_id_mask,
+                    shard.longest_field_id,
+                    field_vec_ngram1,
+                    plo.byte_array,
+                    positions_pointer,
+                );
+                read_multifield_vec(
+                    shard.indexed_field_vec.len(),
+                    shard.indexed_field_id_bits,
+                    shard.indexed_field_id_mask,
+                    shard.longest_field_id,
+                    field_vec_ngram2,
+                    plo.byte_array,
+                    positions_pointer,
+                );
+            }
+            _ => {
+                read_multifield_vec(
+                    shard.indexed_field_vec.len(),
+                    shard.indexed_field_id_bits,
+                    shard.indexed_field_id_mask,
+                    shard.longest_field_id,
+                    field_vec_ngram1,
+                    plo.byte_array,
+                    positions_pointer,
+                );
+                read_multifield_vec(
+                    shard.indexed_field_vec.len(),
+                    shard.indexed_field_id_bits,
+                    shard.indexed_field_id_mask,
+                    shard.longest_field_id,
+                    field_vec_ngram2,
+                    plo.byte_array,
+                    positions_pointer,
+                );
+                read_multifield_vec(
+                    shard.indexed_field_vec.len(),
+                    shard.indexed_field_id_bits,
+                    shard.indexed_field_id_mask,
+                    shard.longest_field_id,
+                    field_vec_ngram3,
+                    plo.byte_array,
+                    positions_pointer,
+                );
+            }
+        }
+
+        read_multifield_vec(
+            shard.indexed_field_vec.len(),
+            shard.indexed_field_id_bits,
+            shard.indexed_field_id_mask,
+            shard.longest_field_id,
+            field_vec,
+            plo.byte_array,
+            positions_pointer,
+        );
+    } else {
+        *is_embedded = true;
+
+        let field_id;
+
+        if plo.p_docid < plo.pointer_pivot_p_docid as i32 {
+            match (
+                shard.indexed_field_vec.len() == 1,
+                rank_position_pointer >> 12,
+            ) {
+                (true, 0b1000..=0b1011) => {
+                    field_vec.push((0, 1));
+                }
+                (true, 0b1100..=0b1111) => {
+                    field_vec.push((0, 2));
+                }
+
+                (false, 0b1100 | 0b1101) => {
+                    field_id = shard.longest_field_id as u16;
+                    field_vec.push((field_id, 1));
+                }
+                (false, 0b1110 | 0b1111) => {
+                    field_id = shard.longest_field_id as u16;
+                    field_vec.push((field_id, 2));
+                }
+
+                (false, 0b1000) => {
+                    let position_bits = 12 - shard.indexed_field_id_bits;
+                    field_id = ((rank_position_pointer >> position_bits)
+                        & shard.indexed_field_id_mask as u32) as u16;
+                    field_vec.push((field_id, 1));
+                }
+                (false, 0b1001) => {
+                    let position_bits = 12 - shard.indexed_field_id_bits;
+                    field_id = ((rank_position_pointer >> position_bits)
+                        & shard.indexed_field_id_mask as u32) as u16;
+                    field_vec.push((field_id, 2));
+                }
+                (false, 0b1010) => {
+                    let position_bits = 12 - shard.indexed_field_id_bits;
+                    field_id = ((rank_position_pointer >> position_bits)
+                        & shard.indexed_field_id_mask as u32) as u16;
+                    field_vec.push((field_id, 3));
+                }
+                (false, 0b1011) => {
+                    let position_bits =
+                        12 - shard.indexed_field_id_bits - shard.indexed_field_id_bits;
+                    field_id = ((rank_position_pointer
+                        >> (position_bits + shard.indexed_field_id_bits))
+                        & shard.indexed_field_id_mask as u32) as u16;
+                    let field_id_2 = ((rank_position_pointer >> position_bits)
+                        & shard.indexed_field_id_mask as u32)
+                        as u16;
+                    field_vec.extend([(field_id, 1), (field_id_2, 1)]);
+                }
+
+                (_, _) => {
+                    println!(
+                        "unsupported single 2 byte pointer embedded {} {:032b}",
+                        shard.indexed_field_vec.len() == 1,
+                        rank_position_pointer >> 12
+                    );
+                }
+            }
+        } else {
+            match (
+                shard.indexed_field_vec.len() == 1,
+                (rank_position_pointer & 0b11111111_11111111_11111111) >> 19,
+            ) {
+                (true, 0b10000..=0b10011) => {
+                    field_vec.push((0, 1));
+                }
+                (true, 0b10100..=0b10111) => {
+                    field_vec.push((0, 2));
+                }
+                (true, 0b11000..=0b11011) => {
+                    field_vec.push((0, 3));
+                }
+                (true, 0b11100..=0b11111) => {
+                    field_vec.push((0, 4));
+                }
+
+                (false, 0b11000 | 0b11001) => {
+                    field_id = shard.longest_field_id as u16;
+                    field_vec.push((field_id, 1));
+                }
+                (false, 0b11010 | 0b11011) => {
+                    field_id = shard.longest_field_id as u16;
+                    field_vec.push((field_id, 2));
+                }
+                (false, 0b11100 | 0b11101) => {
+                    field_id = shard.longest_field_id as u16;
+                    field_vec.push((field_id, 3));
+                }
+                (false, 0b11110 | 0b11111) => {
+                    field_id = shard.longest_field_id as u16;
+                    field_vec.push((field_id, 4));
+                }
+
+                (false, 0b10000) => {
+                    let position_bits = 19 - shard.indexed_field_id_bits;
+                    field_id = ((rank_position_pointer >> position_bits)
+                        & shard.indexed_field_id_mask as u32) as u16;
+                    field_vec.push((field_id, 1));
+                }
+
+                (false, 0b10001) => {
+                    let position_bits = 19 - shard.indexed_field_id_bits;
+                    field_id = ((rank_position_pointer >> position_bits)
+                        & shard.indexed_field_id_mask as u32) as u16;
+                    field_vec.push((field_id, 2));
+                }
+                (false, 0b10010) => {
+                    let position_bits = 19 - shard.indexed_field_id_bits;
+                    field_id = ((rank_position_pointer >> position_bits)
+                        & shard.indexed_field_id_mask as u32) as u16;
+                    field_vec.push((field_id, 3));
+                }
+                (false, 0b10011) => {
+                    let position_bits = 19 - shard.indexed_field_id_bits;
+                    field_id = ((rank_position_pointer >> position_bits)
+                        & shard.indexed_field_id_mask as u32) as u16;
+                    field_vec.push((field_id, 4));
+                }
+                (false, 0b10100) => {
+                    let position_bits =
+                        19 - shard.indexed_field_id_bits - shard.indexed_field_id_bits;
+                    field_id = ((rank_position_pointer
+                        >> (position_bits + shard.indexed_field_id_bits))
+                        & shard.indexed_field_id_mask as u32) as u16;
+                    let field_id_2 = ((rank_position_pointer >> position_bits)
+                        & shard.indexed_field_id_mask as u32)
+                        as u16;
+                    field_vec.extend([(field_id, 1), (field_id_2, 1)]);
+                }
+                (false, 0b10101) => {
+                    let position_bits =
+                        19 - shard.indexed_field_id_bits - shard.indexed_field_id_bits;
+                    field_id = ((rank_position_pointer
+                        >> (position_bits + shard.indexed_field_id_bits))
+                        & shard.indexed_field_id_mask as u32) as u16;
+                    let field_id_2 = ((rank_position_pointer >> position_bits)
+                        & shard.indexed_field_id_mask as u32)
+                        as u16;
+                    field_vec.extend([(field_id, 1), (field_id_2, 2)]);
+                }
+                (false, 0b10110) => {
+                    let position_bits =
+                        19 - shard.indexed_field_id_bits - shard.indexed_field_id_bits;
+                    field_id = ((rank_position_pointer
+                        >> (position_bits + shard.indexed_field_id_bits))
+                        & shard.indexed_field_id_mask as u32) as u16;
+                    let field_id_2 = ((rank_position_pointer >> position_bits)
+                        & shard.indexed_field_id_mask as u32)
+                        as u16;
+                    field_vec.extend([(field_id, 2), (field_id_2, 1)]);
+                }
+                (false, 0b10111) => {
+                    let position_bits = 19
+                        - shard.indexed_field_id_bits
+                        - shard.indexed_field_id_bits
+                        - shard.indexed_field_id_bits;
+                    field_id = ((rank_position_pointer
+                        >> (position_bits
+                            + shard.indexed_field_id_bits
+                            + shard.indexed_field_id_bits))
+                        & shard.indexed_field_id_mask as u32) as u16;
+                    let field_id_2 =
+                        ((rank_position_pointer >> (position_bits + shard.indexed_field_id_bits))
+                            & shard.indexed_field_id_mask as u32) as u16;
+                    let field_id_3 = ((rank_position_pointer >> position_bits)
+                        & shard.indexed_field_id_mask as u32)
+                        as u16;
+                    field_vec.extend([(field_id, 1), (field_id_2, 1), (field_id_3, 1)]);
+                }
+
+                (_, _) => {
+                    println!(
+                        "unsupported single 3 byte pointer embedded {} {:032b}",
+                        shard.indexed_field_vec.len() == 1,
+                        (rank_position_pointer & 0b11111111_11111111_11111111) >> 19
+                    );
+                }
+            }
+        };
+
+        let embedded_positions_count: usize = field_vec.iter().map(|field| field.1).sum();
+        let is_2_byte_pointer = plo.p_docid < plo.pointer_pivot_p_docid as i32;
+        let is_longest_field = rank_position_pointer
+            & (if is_2_byte_pointer {
+                0b01000000_00000000
+            } else {
+                0b01000000_00000000_00000000
+            })
+            != 0;
+        let mut position_bits = match (is_2_byte_pointer, is_longest_field) {
+            (true, true) => 13,
+            (false, true) => 20,
+            (true, false) => 12 - field_vec.len() * shard.indexed_field_id_bits,
+            (false, false) => 19 - field_vec.len() * shard.indexed_field_id_bits,
+        };
+        for (i, position) in embedded_positions
+            .iter_mut()
+            .take(embedded_positions_count)
+            .enumerate()
+        {
+            let bits = position_bits / (embedded_positions_count - i);
+            position_bits -= bits;
+            *position = (rank_position_pointer >> position_bits) & ((1 << bits) - 1);
+        }
+    }
+}
+
 #[inline(always)]
 pub(crate) fn read_singlefield_value(
     positions_count: &mut u32,
@@ -2965,7 +3821,7 @@ pub(crate) fn add_result_multiterm_multifield(
     shard: &Shard,
     docid: usize,
     result_count: &mut i32,
-    search_result: &mut SearchResult,
+    search_result: &mut SearchResultObject,
     top_k: usize,
     result_type: &ResultType,
     field_filter_set: &AHashSet<u16>,
@@ -3113,7 +3969,7 @@ pub(crate) fn add_result_multiterm_multifield(
             plo,
             !facet_filter.is_empty(),
             phrase_query,
-            all_terms_frequent && field_filter_set.is_empty(),
+            all_terms_frequent && field_filter_set.is_empty() && result_type == &ResultType::Count,
         ) {
             facet_count(shard, search_result, docid);
 
@@ -3157,17 +4013,45 @@ pub(crate) fn add_result_multiterm_multifield(
         }
 
         let mut phrasematch_count = 0;
-        if shard.indexed_field_vec.len() == 1 {
+        for plo in non_unique_query_list.iter_mut() {
+            let item = &query_list[index_transpose[plo.term_index_unique]];
+            plo.positions_pointer = item.positions_pointer as usize;
+            plo.is_embedded = item.is_embedded;
+            plo.embedded_positions = item.embedded_positions;
+            plo.field_vec.clone_from(&item.field_vec);
+            plo.p_pos = 0;
+            plo.positions_count = item.positions_count;
+            plo.p_field = 0;
+        }
+
+        'main: for i in 0..shard.indexed_field_vec.len() as u16 {
+            for plo in non_unique_query_list.iter_mut() {
+                while plo.field_vec[plo.p_field].0 < i {
+                    if !plo.is_embedded {
+                        for _ in plo.p_pos..plo.field_vec[plo.p_field].1 as i32 {
+                            get_next_position_multifield(plo);
+                        }
+                    }
+                    if plo.p_field < plo.field_vec.len() - 1 {
+                        plo.p_field += 1;
+                        plo.p_pos = 0;
+                    } else {
+                        break 'main;
+                    }
+                }
+                if plo.field_vec[plo.p_field].0 > i {
+                    continue 'main;
+                }
+            }
+
+            if !field_filter_set.is_empty() && !field_filter_set.contains(&i) {
+                continue;
+            }
+
             for plo in non_unique_query_list.iter_mut() {
                 plo.p_pos = 0;
-                let item = &query_list[index_transpose[plo.term_index_unique]];
-                plo.positions_pointer = item.positions_pointer as usize;
-                plo.positions_count = item.positions_count;
-
-                plo.is_embedded = item.is_embedded;
-                plo.embedded_positions = item.embedded_positions;
-
-                plo.pos = get_next_position_singlefield(plo);
+                plo.positions_count = plo.field_vec[plo.p_field].1 as u32;
+                plo.pos = get_next_position_multifield(plo);
             }
 
             non_unique_query_list.sort_unstable_by(|x, y| {
@@ -3193,20 +4077,31 @@ pub(crate) fn add_result_multiterm_multifield(
                         if non_unique_query_list[t1].p_pos
                             == non_unique_query_list[t1].positions_count as i32
                         {
+                            if (i as usize) < shard.indexed_field_vec.len() - 1 {
+                                for item in non_unique_query_list.iter_mut().skip(1) {
+                                    item.p_pos += 1
+                                }
+                            }
                             break;
                         }
-                        pos1 += get_next_position_singlefield(&mut non_unique_query_list[t1]) + 1;
+                        pos1 += get_next_position_multifield(&mut non_unique_query_list[t1]) + 1;
                     }
-
                     Ordering::Greater => {
                         non_unique_query_list[t2].p_pos += 1;
                         if non_unique_query_list[t2].p_pos
                             == non_unique_query_list[t2].positions_count as i32
                         {
+                            if (i as usize) < shard.indexed_field_vec.len() - 1 {
+                                for (j, item) in non_unique_query_list.iter_mut().enumerate() {
+                                    if j != t2 {
+                                        item.p_pos += 1
+                                    }
+                                }
+                            }
                             break;
                         }
                         pos2 = non_unique_query_list[t2].pos
-                            + get_next_position_singlefield(&mut non_unique_query_list[t2])
+                            + get_next_position_multifield(&mut non_unique_query_list[t2])
                             + 1;
                         non_unique_query_list[t2].pos = pos2;
                     }
@@ -3219,7 +4114,7 @@ pub(crate) fn add_result_multiterm_multifield(
 
                         phrasematch_count += 1;
                         if phrasematch_count >= 1 {
-                            break;
+                            break 'main;
                         }
 
                         t2 = 1;
@@ -3227,160 +4122,30 @@ pub(crate) fn add_result_multiterm_multifield(
                         if non_unique_query_list[t1].p_pos
                             == non_unique_query_list[t1].positions_count as i32
                         {
+                            if (i as usize) < shard.indexed_field_vec.len() - 1 {
+                                for item in non_unique_query_list.iter_mut().skip(1) {
+                                    item.p_pos += 1
+                                }
+                            }
                             break;
                         }
                         non_unique_query_list[t2].p_pos += 1;
                         if non_unique_query_list[t2].p_pos
                             == non_unique_query_list[t2].positions_count as i32
                         {
+                            if (i as usize) < shard.indexed_field_vec.len() - 1 {
+                                for item in non_unique_query_list.iter_mut().skip(2) {
+                                    item.p_pos += 1
+                                }
+                            }
                             break;
                         }
 
-                        pos1 += get_next_position_singlefield(&mut non_unique_query_list[t1]) + 1;
+                        pos1 += get_next_position_multifield(&mut non_unique_query_list[t1]) + 1;
                         pos2 = non_unique_query_list[t2].pos
-                            + get_next_position_singlefield(&mut non_unique_query_list[t2])
+                            + get_next_position_multifield(&mut non_unique_query_list[t2])
                             + 1;
                         non_unique_query_list[t2].pos = pos2;
-                    }
-                }
-            }
-        } else {
-            for plo in non_unique_query_list.iter_mut() {
-                let item = &query_list[index_transpose[plo.term_index_unique]];
-                plo.positions_pointer = item.positions_pointer as usize;
-                plo.is_embedded = item.is_embedded;
-                plo.embedded_positions = item.embedded_positions;
-                plo.field_vec.clone_from(&item.field_vec);
-                plo.p_pos = 0;
-                plo.positions_count = item.positions_count;
-                plo.p_field = 0;
-            }
-
-            'main: for i in 0..shard.indexed_field_vec.len() as u16 {
-                for plo in non_unique_query_list.iter_mut() {
-                    while plo.field_vec[plo.p_field].0 < i {
-                        if !plo.is_embedded {
-                            for _ in plo.p_pos..plo.field_vec[plo.p_field].1 as i32 {
-                                get_next_position_multifield(plo);
-                            }
-                        }
-                        if plo.p_field < plo.field_vec.len() - 1 {
-                            plo.p_field += 1;
-                            plo.p_pos = 0;
-                        } else {
-                            break 'main;
-                        }
-                    }
-                    if plo.field_vec[plo.p_field].0 > i {
-                        continue 'main;
-                    }
-                }
-
-                for plo in non_unique_query_list.iter_mut() {
-                    plo.p_pos = 0;
-                    plo.positions_count = plo.field_vec[plo.p_field].1 as u32;
-                    plo.pos = get_next_position_multifield(plo);
-                }
-
-                if !field_filter_set.is_empty() && !field_filter_set.contains(&i) {
-                    continue;
-                }
-
-                non_unique_query_list.sort_unstable_by(|x, y| {
-                    x.positions_count.partial_cmp(&y.positions_count).unwrap()
-                });
-
-                let t1 = 0;
-                let mut t2 = 1;
-                let mut pos1 = non_unique_query_list[t1].pos;
-                let mut pos2 = non_unique_query_list[t2].pos;
-
-                loop {
-                    match (pos1 + non_unique_query_list[t2].term_index_nonunique as u32)
-                        .cmp(&(pos2 + non_unique_query_list[t1].term_index_nonunique as u32))
-                    {
-                        Ordering::Less => {
-                            if t2 > 1 {
-                                t2 = 1;
-                                pos2 = non_unique_query_list[t2].pos;
-                            }
-
-                            non_unique_query_list[t1].p_pos += 1;
-                            if non_unique_query_list[t1].p_pos
-                                == non_unique_query_list[t1].positions_count as i32
-                            {
-                                if (i as usize) < shard.indexed_field_vec.len() - 1 {
-                                    for item in non_unique_query_list.iter_mut().skip(1) {
-                                        item.p_pos += 1
-                                    }
-                                }
-                                break;
-                            }
-                            pos1 +=
-                                get_next_position_multifield(&mut non_unique_query_list[t1]) + 1;
-                        }
-                        Ordering::Greater => {
-                            non_unique_query_list[t2].p_pos += 1;
-                            if non_unique_query_list[t2].p_pos
-                                == non_unique_query_list[t2].positions_count as i32
-                            {
-                                if (i as usize) < shard.indexed_field_vec.len() - 1 {
-                                    for (j, item) in non_unique_query_list.iter_mut().enumerate() {
-                                        if j != t2 {
-                                            item.p_pos += 1
-                                        }
-                                    }
-                                }
-                                break;
-                            }
-                            pos2 = non_unique_query_list[t2].pos
-                                + get_next_position_multifield(&mut non_unique_query_list[t2])
-                                + 1;
-                            non_unique_query_list[t2].pos = pos2;
-                        }
-                        Ordering::Equal => {
-                            if t2 + 1 < non_unique_query_list.len() {
-                                t2 += 1;
-                                pos2 = non_unique_query_list[t2].pos;
-                                continue;
-                            }
-
-                            phrasematch_count += 1;
-                            if phrasematch_count >= 1 {
-                                break 'main;
-                            }
-
-                            t2 = 1;
-                            non_unique_query_list[t1].p_pos += 1;
-                            if non_unique_query_list[t1].p_pos
-                                == non_unique_query_list[t1].positions_count as i32
-                            {
-                                if (i as usize) < shard.indexed_field_vec.len() - 1 {
-                                    for item in non_unique_query_list.iter_mut().skip(1) {
-                                        item.p_pos += 1
-                                    }
-                                }
-                                break;
-                            }
-                            non_unique_query_list[t2].p_pos += 1;
-                            if non_unique_query_list[t2].p_pos
-                                == non_unique_query_list[t2].positions_count as i32
-                            {
-                                if (i as usize) < shard.indexed_field_vec.len() - 1 {
-                                    for item in non_unique_query_list.iter_mut().skip(2) {
-                                        item.p_pos += 1
-                                    }
-                                }
-                                break;
-                            }
-
-                            pos1 +=
-                                get_next_position_multifield(&mut non_unique_query_list[t1]) + 1;
-                            pos2 = non_unique_query_list[t2].pos
-                                + get_next_position_multifield(&mut non_unique_query_list[t2])
-                                + 1;
-                            non_unique_query_list[t2].pos = pos2;
-                        }
                     }
                 }
             }
@@ -3419,7 +4184,7 @@ pub(crate) fn add_result_multiterm_singlefield(
     shard: &Shard,
     docid: usize,
     result_count: &mut i32,
-    search_result: &mut SearchResult,
+    search_result: &mut SearchResultObject,
     top_k: usize,
     result_type: &ResultType,
     field_filter_set: &AHashSet<u16>,
@@ -3547,7 +4312,7 @@ pub(crate) fn add_result_multiterm_singlefield(
             plo,
             !facet_filter.is_empty(),
             phrase_query,
-            all_terms_frequent && field_filter_set.is_empty(),
+            all_terms_frequent && field_filter_set.is_empty() && result_type == &ResultType::Count,
         ) {
             facet_count(shard, search_result, docid);
 

@@ -8,11 +8,11 @@ use crate::{
         PostingListObjectQuery, QueueObject, ROARING_BLOCK_SIZE, Shard,
     },
     intersection::intersection_blockid,
-    search::{FilterSparse, Ranges, ResultType, SearchResult},
+    search::{FilterSparse, QueryType, Ranges, ResultType, SearchResultObject},
     single::{single_blockid, single_docid},
     utils::{
-        block_copy, read_f32, read_f64, read_i8, read_i16, read_i32, read_i64, read_u16, read_u32,
-        read_u64, write_u64,
+        read_f32, read_f64, read_i8, read_i16, read_i32, read_i64, read_u16, read_u32, read_u64,
+        write_u64,
     },
 };
 
@@ -36,11 +36,12 @@ pub(crate) async fn union_docid<'a>(
     not_query_list: &mut [PostingListObjectQuery<'a>],
     block_id: usize,
     result_count: &mut i32,
-    search_result: &mut SearchResult<'_>,
+    search_result: &mut SearchResultObject<'_>,
     top_k: usize,
     result_type: &ResultType,
     field_filter_set: &AHashSet<u16>,
     facet_filter: &[FilterSparse],
+    required_terms: usize,
 ) {
     for plo in not_query_list.iter_mut() {
         let query_list_item_mut = plo;
@@ -180,8 +181,10 @@ pub(crate) async fn union_docid<'a>(
 
             single_docid(
                 shard,
+                non_unique_query_list,
                 query_list,
                 not_query_list,
+                false,
                 &query_list[single_term_index].blocks
                     [query_list[single_term_index].p_block as usize],
                 single_term_index,
@@ -200,6 +203,10 @@ pub(crate) async fn union_docid<'a>(
     };
 
     if result_type == &ResultType::Count {
+        if required_terms > 0 {
+            return;
+        }
+
         union_count(
             shard,
             result_count,
@@ -268,11 +275,12 @@ pub(crate) async fn union_blockid<'a>(
     query_list: &mut Vec<PostingListObjectQuery<'a>>,
     not_query_list: &mut [PostingListObjectQuery<'a>],
     result_count_arc: &Arc<AtomicUsize>,
-    search_result: &mut SearchResult<'_>,
+    search_result: &mut SearchResultObject<'_>,
     top_k: usize,
     result_type: &ResultType,
     field_filter_set: &AHashSet<u16>,
     facet_filter: &[FilterSparse],
+    required_terms: usize,
 ) {
     let item_0 = &query_list[0];
     let enable_inter_query_threading_multi =
@@ -298,7 +306,7 @@ pub(crate) async fn union_blockid<'a>(
         }
 
         if !enable_inter_query_threading_multi {
-            if shard.meta.access_type == AccessType::Mmap {
+            if shard.index_config.access_type == AccessType::Mmap {
                 for query_list_item_mut in query_list.iter_mut() {
                     let segment = &shard.segments_index[query_list_item_mut.key0 as usize];
                     query_list_item_mut.byte_array =
@@ -352,6 +360,7 @@ pub(crate) async fn union_blockid<'a>(
                 result_type,
                 field_filter_set,
                 facet_filter,
+                required_terms,
             )
             .await;
 
@@ -407,7 +416,7 @@ pub(crate) async fn union_scan_8<'a>(
     not_query_list: &mut [PostingListObjectQuery<'a>],
     block_id: usize,
     result_count: &mut i32,
-    search_result: &mut SearchResult<'_>,
+    search_result: &mut SearchResultObject<'_>,
     top_k: usize,
     result_type: &ResultType,
     field_filter_set: &AHashSet<u16>,
@@ -602,7 +611,7 @@ pub(crate) async fn union_scan_32<'a>(
     not_query_list: &mut [PostingListObjectQuery<'a>],
     block_id: usize,
     result_count: &mut i32,
-    search_result: &mut SearchResult<'_>,
+    search_result: &mut SearchResultObject<'_>,
     top_k: usize,
     result_type: &ResultType,
     field_filter_set: &AHashSet<u16>,
@@ -621,7 +630,7 @@ pub(crate) async fn union_scan_32<'a>(
     });
 
     let mut max_score = 0.0;
-    let mut mask = u32::MAX >> (32 - query_list.len());
+    let mut mask = u32::MAX >> (union_max - cmp::min(query_list.len(), union_max));
     for plo in query_list.iter_mut().take(union_max).rev() {
         if plo.end_flag {
             continue;
@@ -759,13 +768,15 @@ pub(crate) async fn union_scan_32<'a>(
                     || query_terms_bitset & mask > 0)
             {
                 let mut query_terms_max_score_sum = 0f32;
-                for (j, plo) in query_list.iter().enumerate() {
+                for (j, plo) in query_list.iter().take(query_list_len).enumerate() {
                     if (query_terms_bitset & (1 << j)) > 0 {
                         query_terms_max_score_sum +=
                             plo.blocks[plo.p_block as usize].max_block_score;
                     }
                 }
-                if query_terms_max_score_sum > search_result.topk_candidates._elements[0].score {
+                if search_result.topk_candidates.current_heap_size < top_k
+                    || query_terms_max_score_sum > search_result.topk_candidates._elements[0].score
+                {
                     for (j, query_term) in query_list.iter_mut().take(query_list_len).enumerate() {
                         query_term.bm25_flag = (query_terms_bitset & (1 << j)) > 0;
 
@@ -807,69 +818,49 @@ pub(crate) async fn union_scan_32<'a>(
 pub(crate) async fn union_count<'a>(
     shard: &'a Shard,
     result_count: &mut i32,
-    search_result: &mut SearchResult<'_>,
+    search_result: &mut SearchResultObject<'_>,
 
     query_list: &mut [PostingListObjectQuery<'a>],
     not_query_list: &mut [PostingListObjectQuery<'a>],
     facet_filter: &[FilterSparse],
     block_id: usize,
 ) {
-    query_list.sort_unstable_by(|a, b| b.p_docid_count.partial_cmp(&a.p_docid_count).unwrap());
-
-    let mut result_count_local =
-        query_list[0].blocks[query_list[0].p_block as usize].posting_count as u32 + 1;
+    let mut result_count_local = 0u32;
 
     let mut bitmap_0: [u8; 8192] = [0u8; 8192];
+    let mut first_valid = true;
 
-    for (i, plo) in query_list.iter_mut().enumerate() {
+    for plo in query_list.iter_mut() {
         if plo.end_flag {
             continue;
         }
+        let is_first = first_valid;
+        first_valid = false;
 
         if plo.compression_type == CompressionType::Bitmap {
-            if i == 0 {
-                block_copy(
-                    plo.byte_array,
-                    plo.compressed_doc_id_range,
-                    &mut bitmap_0,
-                    0,
-                    8192,
-                );
-            } else {
-                for i in (0..8192).step_by(8) {
-                    let x1 = read_u64(&bitmap_0, i);
-                    let x2 = read_u64(&plo.byte_array[plo.compressed_doc_id_range..], i);
-                    result_count_local += u64::count_ones(!x1 & x2);
-                    write_u64(x1 | x2, &mut bitmap_0, i);
-                }
+            for i in (0..8192).step_by(8) {
+                let x1 = read_u64(&bitmap_0, i);
+                let x2 = read_u64(&plo.byte_array[plo.compressed_doc_id_range..], i);
+                result_count_local += u64::count_ones(!x1 & x2);
+                write_u64(x1 | x2, &mut bitmap_0, i);
             }
         } else if plo.compression_type == CompressionType::Array {
-            if i == 0 {
-                for i in 0..plo.p_docid_count {
-                    let docid =
-                        read_u16(&plo.byte_array[plo.compressed_doc_id_range..], i * 2) as usize;
-                    let byte_index = docid >> 3;
-                    let bit_index = docid & 7;
+            for i in 0..plo.p_docid_count {
+                let docid =
+                    read_u16(&plo.byte_array[plo.compressed_doc_id_range..], i * 2) as usize;
+                let byte_index = docid >> 3;
+                let bit_index = docid & 7;
 
-                    bitmap_0[byte_index] |= 1 << bit_index;
-                }
-            } else {
-                for i in 0..plo.p_docid_count {
-                    let docid =
-                        read_u16(&plo.byte_array[plo.compressed_doc_id_range..], i * 2) as usize;
-                    let byte_index = docid >> 3;
-                    let bit_index = docid & 7;
-
-                    if bitmap_0[byte_index] & (1 << bit_index) == 0 {
-                        bitmap_0[byte_index] |= 1 << bit_index;
-                        result_count_local += 1;
-                    }
+                let bit_mask = 1 << bit_index;
+                if bitmap_0[byte_index] & bit_mask == 0 {
+                    bitmap_0[byte_index] |= bit_mask;
+                    result_count_local += 1;
                 }
             }
         } else {
             let runs_count = read_u16(&plo.byte_array[plo.compressed_doc_id_range..], 0) as i32;
 
-            if i == 0 {
+            if is_first {
                 for ii in (1..(runs_count << 1) + 1).step_by(2) {
                     let startdocid = read_u16(
                         &plo.byte_array[plo.compressed_doc_id_range..],
@@ -880,12 +871,11 @@ pub(crate) async fn union_count<'a>(
                         (ii + 1) as usize * 2,
                     ) as usize;
 
+                    result_count_local += runlength as u32 + 1;
                     for j in 0..=runlength {
                         let docid = startdocid + j;
-                        let byte_index = docid >> 3;
-                        let bit_index = docid & 7;
 
-                        bitmap_0[byte_index] |= 1 << bit_index;
+                        bitmap_0[docid >> 3] |= 1 << (docid & 7);
                     }
                 }
             } else {
@@ -904,8 +894,9 @@ pub(crate) async fn union_count<'a>(
                         let byte_index = docid >> 3;
                         let bit_index = docid & 7;
 
-                        if bitmap_0[byte_index] & (1 << bit_index) == 0 {
-                            bitmap_0[byte_index] |= 1 << bit_index;
+                        let bit_mask = 1 << bit_index;
+                        if bitmap_0[byte_index] & bit_mask == 0 {
+                            bitmap_0[byte_index] |= bit_mask;
                             result_count_local += 1;
                         }
                     }
@@ -926,8 +917,9 @@ pub(crate) async fn union_count<'a>(
                         read_u16(&plo.byte_array[plo.compressed_doc_id_range..], i * 2) as usize;
                     let byte_index = docid >> 3;
                     let bit_index = docid & 7;
-                    if bitmap_0[byte_index] & (1 << bit_index) != 0 {
-                        bitmap_0[byte_index] &= !(1 << bit_index);
+                    let bit_mask = 1 << bit_index;
+                    if bitmap_0[byte_index] & bit_mask != 0 {
+                        bitmap_0[byte_index] &= !bit_mask;
                         result_count_local -= 1;
                     }
                 }
@@ -951,8 +943,9 @@ pub(crate) async fn union_count<'a>(
 
                         let byte_index = docid >> 3;
                         let bit_index = docid & 7;
-                        if bitmap_0[byte_index] & (1 << bit_index) != 0 {
-                            bitmap_0[byte_index] &= !(1 << bit_index);
+                        let bit_mask = 1 << bit_index;
+                        if bitmap_0[byte_index] & bit_mask != 0 {
+                            bitmap_0[byte_index] &= !bit_mask;
                             result_count_local -= 1;
                         }
                     }
@@ -1001,6 +994,9 @@ pub(crate) async fn union_count<'a>(
                     continue 'next;
                 }
 
+                if search_result.query_facets.is_empty() {
+                    continue 'next;
+                }
                 for (i, facet) in shard.facets.iter().enumerate() {
                     if search_result.query_facets[i].length == 0 {
                         continue;
@@ -1012,7 +1008,7 @@ pub(crate) async fn union_count<'a>(
                                 [(shard.facets_size_sum * docid) + facet.offset];
                             ranges
                                 .binary_search_by_key(&facet_value, |range| range.1)
-                                .map_or_else(|idx| idx as u16 - 1, |idx| idx as u16)
+                                .map_or_else(|idx| idx.saturating_sub(1) as u16, |idx| idx as u16)
                                 as u32
                         }
                         Ranges::U16(_range_type, ranges) => {
@@ -1022,7 +1018,7 @@ pub(crate) async fn union_count<'a>(
                             );
                             ranges
                                 .binary_search_by_key(&facet_value, |range| range.1)
-                                .map_or_else(|idx| idx as u16 - 1, |idx| idx as u16)
+                                .map_or_else(|idx| idx.saturating_sub(1) as u16, |idx| idx as u16)
                                 as u32
                         }
                         Ranges::U32(_range_type, ranges) => {
@@ -1032,7 +1028,7 @@ pub(crate) async fn union_count<'a>(
                             );
                             ranges
                                 .binary_search_by_key(&facet_value, |range| range.1)
-                                .map_or_else(|idx| idx as u16 - 1, |idx| idx as u16)
+                                .map_or_else(|idx| idx.saturating_sub(1) as u16, |idx| idx as u16)
                                 as u32
                         }
                         Ranges::U64(_range_type, ranges) => {
@@ -1042,7 +1038,7 @@ pub(crate) async fn union_count<'a>(
                             );
                             ranges
                                 .binary_search_by_key(&facet_value, |range| range.1)
-                                .map_or_else(|idx| idx as u16 - 1, |idx| idx as u16)
+                                .map_or_else(|idx| idx.saturating_sub(1) as u16, |idx| idx as u16)
                                 as u32
                         }
                         Ranges::I8(_range_type, ranges) => {
@@ -1052,7 +1048,7 @@ pub(crate) async fn union_count<'a>(
                             );
                             ranges
                                 .binary_search_by_key(&facet_value, |range| range.1)
-                                .map_or_else(|idx| idx as u16 - 1, |idx| idx as u16)
+                                .map_or_else(|idx| idx.saturating_sub(1) as u16, |idx| idx as u16)
                                 as u32
                         }
                         Ranges::I16(_range_type, ranges) => {
@@ -1062,7 +1058,7 @@ pub(crate) async fn union_count<'a>(
                             );
                             ranges
                                 .binary_search_by_key(&facet_value, |range| range.1)
-                                .map_or_else(|idx| idx as u16 - 1, |idx| idx as u16)
+                                .map_or_else(|idx| idx.saturating_sub(1) as u16, |idx| idx as u16)
                                 as u32
                         }
                         Ranges::I32(_range_type, ranges) => {
@@ -1072,7 +1068,7 @@ pub(crate) async fn union_count<'a>(
                             );
                             ranges
                                 .binary_search_by_key(&facet_value, |range| range.1)
-                                .map_or_else(|idx| idx as u16 - 1, |idx| idx as u16)
+                                .map_or_else(|idx| idx.saturating_sub(1) as u16, |idx| idx as u16)
                                 as u32
                         }
                         Ranges::I64(_range_type, ranges) => {
@@ -1082,7 +1078,7 @@ pub(crate) async fn union_count<'a>(
                             );
                             ranges
                                 .binary_search_by_key(&facet_value, |range| range.1)
-                                .map_or_else(|idx| idx as u16 - 1, |idx| idx as u16)
+                                .map_or_else(|idx| idx.saturating_sub(1) as u16, |idx| idx as u16)
                                 as u32
                         }
                         Ranges::Timestamp(_range_type, ranges) => {
@@ -1092,7 +1088,7 @@ pub(crate) async fn union_count<'a>(
                             );
                             ranges
                                 .binary_search_by_key(&facet_value, |range| range.1)
-                                .map_or_else(|idx| idx as u16 - 1, |idx| idx as u16)
+                                .map_or_else(|idx| idx.saturating_sub(1) as u16, |idx| idx as u16)
                                 as u32
                         }
                         Ranges::F32(_range_type, ranges) => {
@@ -1104,7 +1100,7 @@ pub(crate) async fn union_count<'a>(
                                 .binary_search_by(|range| {
                                     range.1.partial_cmp(&facet_value).unwrap()
                                 })
-                                .map_or_else(|idx| idx as u16 - 1, |idx| idx as u16)
+                                .map_or_else(|idx| idx.saturating_sub(1) as u16, |idx| idx as u16)
                                 as u32
                         }
                         Ranges::F64(_range_type, ranges) => {
@@ -1116,7 +1112,7 @@ pub(crate) async fn union_count<'a>(
                                 .binary_search_by(|range| {
                                     range.1.partial_cmp(&facet_value).unwrap()
                                 })
-                                .map_or_else(|idx| idx as u16 - 1, |idx| idx as u16)
+                                .map_or_else(|idx| idx.saturating_sub(1) as u16, |idx| idx as u16)
                                 as u32
                         }
                         Ranges::Point(_range_type, ranges, base, unit) => {
@@ -1130,7 +1126,7 @@ pub(crate) async fn union_count<'a>(
                                 .binary_search_by(|range| {
                                     range.1.partial_cmp(&facet_value_distance).unwrap()
                                 })
-                                .map_or_else(|idx| idx as u16 - 1, |idx| idx as u16)
+                                .map_or_else(|idx| idx.saturating_sub(1) as u16, |idx| idx as u16)
                                 as u32
                         }
 
@@ -1171,7 +1167,7 @@ pub(crate) async fn union_docid_2<'a>(
     query_list: &mut Vec<PostingListObjectQuery<'a>>,
     not_query_list: &mut Vec<PostingListObjectQuery<'a>>,
     result_count_arc: &Arc<AtomicUsize>,
-    search_result: &mut SearchResult<'_>,
+    search_result: &mut SearchResultObject<'_>,
     top_k: usize,
     result_type: &ResultType,
     field_filter_set: &AHashSet<u16>,
@@ -1179,7 +1175,10 @@ pub(crate) async fn union_docid_2<'a>(
     matching_blocks: &mut i32,
     query_term_count: usize,
 ) {
-    let filtered = !not_query_list.is_empty() || !field_filter_set.is_empty();
+    let filtered = !not_query_list.is_empty()
+        || !field_filter_set.is_empty()
+        || !shard.delete_hashset.is_empty();
+
     let mut count = 0;
     if filtered {
         single_blockid(
@@ -1187,6 +1186,7 @@ pub(crate) async fn union_docid_2<'a>(
             non_unique_query_list,
             &mut query_list[0..1].to_vec(),
             not_query_list,
+            false,
             result_count_arc,
             search_result,
             top_k,
@@ -1202,6 +1202,7 @@ pub(crate) async fn union_docid_2<'a>(
             non_unique_query_list,
             &mut query_list[1..2].to_vec(),
             not_query_list,
+            false,
             result_count_arc,
             search_result,
             top_k,
@@ -1233,36 +1234,37 @@ pub(crate) async fn union_docid_2<'a>(
     )
     .await;
 
-    let mut result_count_local = if filtered {
+    let result_count_global = result_count_arc.load(Ordering::Relaxed);
+    let result_count_local = if filtered {
         count
     } else {
-        (query_list[0].posting_count + query_list[1].posting_count) as usize
+        if query_list[0].op == QueryType::Intersection {
+            query_list[0].posting_count as usize
+        } else if query_list[1].op == QueryType::Intersection {
+            query_list[1].posting_count as usize
+        } else {
+            (query_list[0].posting_count + query_list[1].posting_count) as usize
+                - result_count_global
+        }
     };
-    let result_count_global = result_count_arc.load(Ordering::Relaxed);
-    if result_count_local > result_count_global {
-        result_count_local -= result_count_global
-    }
 
     if result_type == &ResultType::Count {
         result_count_arc.store(result_count_local, Ordering::Relaxed);
         return;
     }
 
-    if (search_result.topk_candidates.current_heap_size < top_k)
-        || (query_list[0].max_list_score > search_result.topk_candidates._elements[0].score)
+    if query_list[1].op != QueryType::Intersection
+        && ((search_result.topk_candidates.current_heap_size < top_k)
+            || (query_list[0].max_list_score > search_result.topk_candidates._elements[0].score))
     {
-        for i in 0..search_result.topk_candidates.current_heap_size {
-            search_result.topk_candidates.docid_hashset.insert(
-                search_result.topk_candidates._elements[i].doc_id,
-                search_result.topk_candidates._elements[i].score,
-            );
-        }
+        search_result.topk_candidates.pin_heap();
 
         single_blockid(
             shard,
             non_unique_query_list,
             &mut query_list[0..1].to_vec(),
             not_query_list,
+            false,
             result_count_arc,
             search_result,
             top_k,
@@ -1274,21 +1276,18 @@ pub(crate) async fn union_docid_2<'a>(
         .await;
     }
 
-    if (search_result.topk_candidates.current_heap_size < top_k)
-        || (query_list[1].max_list_score > search_result.topk_candidates._elements[0].score)
+    if query_list[0].op != QueryType::Intersection
+        && ((search_result.topk_candidates.current_heap_size < top_k)
+            || (query_list[1].max_list_score > search_result.topk_candidates._elements[0].score))
     {
-        for i in 0..search_result.topk_candidates.current_heap_size {
-            search_result.topk_candidates.docid_hashset.insert(
-                search_result.topk_candidates._elements[i].doc_id,
-                search_result.topk_candidates._elements[i].score,
-            );
-        }
+        search_result.topk_candidates.pin_heap();
 
         single_blockid(
             shard,
             non_unique_query_list,
             &mut query_list[1..2].to_vec(),
             not_query_list,
+            false,
             result_count_arc,
             search_result,
             top_k,
@@ -1312,7 +1311,7 @@ pub(crate) async fn union_docid_3<'a>(
     not_query_list: &mut Vec<PostingListObjectQuery<'a>>,
 
     result_count_arc: &Arc<AtomicUsize>,
-    search_result: &mut SearchResult,
+    search_result: &mut SearchResultObject,
     top_k: usize,
     result_type: &ResultType,
     field_filter_set: &AHashSet<u16>,
@@ -1320,13 +1319,43 @@ pub(crate) async fn union_docid_3<'a>(
     matching_blocks: &mut i32,
     recursion_count: usize,
     query_term_count: usize,
+    empty_streak: usize,
+    required_terms: usize,
 ) {
     let queue_object = query_queue.remove(0);
 
     let mut query_list = queue_object.query_list;
 
     if result_type == &ResultType::Topk || result_type == &ResultType::TopkCount {
-        if query_list.len() >= 3 {
+        let mut streak = empty_streak;
+        const EMPTY_STREAK_LIMIT: usize = 5;
+        let sparse_threshold = shard.indexed_doc_count / 128;
+        if recursion_count == 0
+            && query_list
+                .iter()
+                .all(|plo| (plo.posting_count as usize) < sparse_threshold)
+        {
+            union_blockid(
+                shard,
+                non_unique_query_list,
+                &mut query_list,
+                not_query_list,
+                result_count_arc,
+                search_result,
+                top_k,
+                &ResultType::Topk,
+                field_filter_set,
+                facet_filter,
+                required_terms,
+            )
+            .await;
+            for plo in query_list.iter_mut() {
+                plo.p_block = 0;
+                plo.end_flag_block = false;
+            }
+        } else if query_list.len() >= 3 {
+            let (heap_size_before, heap_min_before) = search_result.topk_candidates.heap_progress();
+
             intersection_blockid(
                 shard,
                 non_unique_query_list,
@@ -1344,12 +1373,15 @@ pub(crate) async fn union_docid_3<'a>(
             )
             .await;
 
-            for j in 0..search_result.topk_candidates.current_heap_size {
-                search_result.topk_candidates.docid_hashset.insert(
-                    search_result.topk_candidates._elements[j].doc_id,
-                    search_result.topk_candidates._elements[j].score,
-                );
+            {
+                let (heap_size_after, heap_min_after) =
+                    search_result.topk_candidates.heap_progress();
+                let productive = heap_size_after > heap_size_before
+                    || (heap_size_after > 0 && heap_min_after > heap_min_before);
+                streak = if productive { 0 } else { empty_streak + 1 };
             }
+
+            search_result.topk_candidates.pin_heap();
 
             {
                 for i in queue_object.query_index..query_list.len() {
@@ -1366,6 +1398,16 @@ pub(crate) async fn union_docid_3<'a>(
                     } else {
                         [&query_list[0..ii], &query_list[ii + 1..query_list.len()]].concat()
                     };
+
+                    if required_terms > 0
+                        && query_list
+                            .iter()
+                            .filter(|plo| plo.op == QueryType::Intersection)
+                            .count()
+                            < required_terms
+                    {
+                        continue;
+                    }
 
                     let mut max_score = 0.0;
                     for term in list.iter() {
@@ -1427,14 +1469,9 @@ pub(crate) async fn union_docid_3<'a>(
                 || query_queue.first().unwrap().max_score
                     > search_result.topk_candidates._elements[0].score)
         {
-            for i in 0..search_result.topk_candidates.current_heap_size {
-                search_result.topk_candidates.docid_hashset.insert(
-                    search_result.topk_candidates._elements[i].doc_id,
-                    search_result.topk_candidates._elements[i].score,
-                );
-            }
+            search_result.topk_candidates.pin_heap();
 
-            if recursion_count < 200 {
+            if recursion_count < 200 && streak < EMPTY_STREAK_LIMIT {
                 union_docid_3(
                     shard,
                     non_unique_query_list,
@@ -1449,8 +1486,46 @@ pub(crate) async fn union_docid_3<'a>(
                     matching_blocks,
                     recursion_count + 1,
                     query_term_count,
+                    streak,
+                    required_terms,
                 )
                 .await;
+            } else {
+                search_result.topk_candidates.pin_heap();
+
+                let mut merged: Vec<PostingListObjectQuery> = Vec::new();
+                for pending in query_queue.iter() {
+                    if search_result.topk_candidates.current_heap_size >= top_k
+                        && pending.max_score <= search_result.topk_candidates._elements[0].score
+                    {
+                        continue;
+                    }
+                    for term in pending.query_list.iter() {
+                        if !merged
+                            .iter()
+                            .any(|m| m.term_index_unique == term.term_index_unique)
+                        {
+                            merged.push(term.clone());
+                        }
+                    }
+                }
+
+                if !merged.is_empty() {
+                    union_blockid(
+                        shard,
+                        non_unique_query_list,
+                        &mut merged,
+                        not_query_list,
+                        result_count_arc,
+                        search_result,
+                        top_k,
+                        &ResultType::Topk,
+                        field_filter_set,
+                        facet_filter,
+                        required_terms,
+                    )
+                    .await;
+                }
             }
         }
     }
@@ -1473,6 +1548,7 @@ pub(crate) async fn union_docid_3<'a>(
             &ResultType::Count,
             field_filter_set,
             facet_filter,
+            required_terms,
         )
         .await;
     }

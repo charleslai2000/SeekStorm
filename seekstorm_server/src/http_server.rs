@@ -11,10 +11,9 @@ use std::path::{Path, PathBuf};
 use std::process;
 use std::str;
 use std::sync::Arc;
-use std::time::Instant;
 use std::{convert::Infallible, net::SocketAddr};
 
-use chrono::Utc;
+use jiff::Timestamp;
 use rand::TryRng;
 use rand::rngs::SysRng;
 
@@ -22,18 +21,21 @@ use http_body_util::{BodyExt, Full, combinators::BoxBody};
 use hyper::{
     Method, Request, Response, StatusCode,
     body::{Bytes, Incoming},
+    header::HeaderValue,
     service::service_fn,
 };
 use hyper_util::rt::{TokioExecutor, TokioIo};
 
 use seekstorm::INDEX_RUNTIME;
 use seekstorm::index::{
-    ApikeyObject, CreateIndexRequest, DeleteApikeyRequest, Document, GetDocumentRequest,
-    GetIteratorRequest, SearchRequestObject, Synonym,
+    ApikeyObject, ApikeyQuotaObject, CreateIndexRequest, DeleteApikeyRequest, Document,
+    GetDocumentRequest, GetIteratorRequest, Synonym,
 };
-use seekstorm::search::{QueryRewriting, QueryType, ResultType, Search, SearchMode};
+use seekstorm::search::{
+    DocumentOption, QueryRewriting, QueryType, QueryVector, ResultType, Search, SearchMode,
+    SearchRequest,
+};
 
-use seekstorm::vector::Embedding;
 use seekstorm::vector_similarity::AnnMode;
 use sha2::Digest;
 use sha2::Sha256;
@@ -62,20 +64,20 @@ use crate::api_endpoints::{index_document_api, query_index_api_get, query_index_
 use crate::multi_tenancy::get_apikey_hash;
 use crate::{MASTER_KEY_SECRET, VERSION};
 
-const INDEX_HTML: &str = include_str!("web/index.html");
-const FLEXBOX_CSS: &str = include_str!("web/css/flexboxgrid.min.css");
-const MASTER_CSS: &str = include_str!("web/css/master.css");
-const MASTER_JS: &str = include_str!("web/js/master.js");
-const AUTOCOMPLETE_JS: &str = include_str!("web/js/autocomplete.js");
-const JQUERY_JS: &str = include_str!("web/js/jquery-3.7.1.min.js");
-const LOGO_SVG: &[u8] = include_bytes!("web/svg/logo.svg");
-const FAVICON_16: &[u8] = include_bytes!("web/favicon-16x16.png");
-const FAVICON_32: &[u8] = include_bytes!("web/favicon-32x32.png");
+const INDEX_HTML: &str = include_str!("../web/index.html");
+const FLEXBOX_CSS: &str = include_str!("../web/css/flexboxgrid.min.css");
+const MASTER_CSS: &str = include_str!("../web/css/master.css");
+const MASTER_JS: &str = include_str!("../web/js/master.js");
+const AUTOCOMPLETE_JS: &str = include_str!("../web/js/autocomplete.js");
+const JQUERY_JS: &str = include_str!("../web/js/jquery-3.7.1.min.js");
+const LOGO_SVG: &[u8] = include_bytes!("../web/svg/logo.svg");
+const FAVICON_16: &[u8] = include_bytes!("../web/favicon-16x16.png");
+const FAVICON_32: &[u8] = include_bytes!("../web/favicon-32x32.png");
 
-const HISTOGRAM_CSS: &str = include_str!("web/css/bootstrap.histogram.slider.css");
-const SLIDER_CSS: &str = include_str!("web/css/histogram.slider.css");
-const HISTOGRAM_JS: &str = include_str!("web/js/bootstrap.histogram.slider.js");
-const SLIDER_JS: &str = include_str!("web/js/bootstrap-slider.js");
+const HISTOGRAM_CSS: &str = include_str!("../web/css/bootstrap.histogram.slider.css");
+const SLIDER_CSS: &str = include_str!("../web/css/histogram.slider.css");
+const HISTOGRAM_JS: &str = include_str!("../web/js/bootstrap.histogram.slider.js");
+const SLIDER_JS: &str = include_str!("../web/js/bootstrap-slider.js");
 
 pub(crate) fn calculate_hash<T: Hash>(t: &T) -> u64 {
     let mut s = DefaultHasher::new();
@@ -93,12 +95,22 @@ pub(crate) fn status(
         .unwrap()
 }
 
+fn with_cors_headers(
+    mut response: Response<BoxBody<Bytes, Infallible>>,
+) -> Response<BoxBody<Bytes, Infallible>> {
+    response
+        .headers_mut()
+        .insert("Access-Control-Allow-Origin", HeaderValue::from_static("*"));
+    response
+}
+
 enum HttpServerError {
     IndexNotFound,
     ApiKeyNotFound,
     SynonymsNotFound,
     Unauthorized,
     BadRequest(String),
+    InternalServerError,
     NotImplemented,
     FileNotFound,
     DocumentNotFound,
@@ -125,6 +137,10 @@ impl From<HttpServerError> for Result<Response<BoxBody<Bytes, Infallible>>, Infa
                 StatusCode::BAD_REQUEST,
                 format!("bad request:{}", error_message),
             ),
+            HttpServerError::InternalServerError => status(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal server error".to_string(),
+            ),
             HttpServerError::NotImplemented => {
                 status(StatusCode::NOT_IMPLEMENTED, "not implemented".to_string())
             }
@@ -148,8 +164,7 @@ pub(crate) async fn rate_limit(
 ) -> bool {
     const GRACE_VIOLATION_COUNT: usize = 10;
 
-    let timestamp_nanos =
-        usize::try_from(Utc::now().timestamp_nanos_opt().unwrap_or(0)).unwrap_or(0);
+    let timestamp_nanos = usize::try_from(Timestamp::now().as_nanosecond()).unwrap_or(0);
 
     let mut apikey_list_mut = apikey_list.write().await;
     if let Some(apikey_object) = apikey_list_mut.get_mut(&apikey_hash) {
@@ -181,6 +196,16 @@ pub(crate) async fn http_request_handler(
     _remote_addr: SocketAddr,
     force_shard_number: Option<usize>,
 ) -> Result<Response<BoxBody<Bytes, Infallible>>, Infallible> {
+    if req.method() == Method::OPTIONS {
+        return Ok(Response::builder()
+            .status(StatusCode::NO_CONTENT)
+            .header("Access-Control-Allow-Origin", "*")
+            .header("Access-Control-Allow-Methods", "POST, GET, OPTIONS")
+            .header("Access-Control-Allow-Headers", "content-type, apikey")
+            .body(BoxBody::new(Full::new(Bytes::new())))
+            .unwrap());
+    }
+
     let apikey_header = req
         .headers()
         .get("apikey")
@@ -216,7 +241,9 @@ pub(crate) async fn http_request_handler(
             Ok(Response::new(BoxBody::new(Full::new(live_message.into()))))
         }
 
-        ("api", "v2", "index", _, "query", _, &Method::POST) => {
+        ("api", "v2", "index", _, "query", _, method)
+            if *method == Method::POST || *method == Method::QUERY =>
+        {
             let Some(apikey) = apikey_header else {
                 return HttpServerError::Unauthorized.into();
             };
@@ -237,7 +264,11 @@ pub(crate) async fn http_request_handler(
                 return HttpServerError::IndexNotFound.into();
             };
 
-            let request_bytes = req.into_body().collect().await.unwrap().to_bytes();
+            let Ok(collected_body) = req.into_body().collect().await else {
+                return HttpServerError::BadRequest("failed to read request body".to_string())
+                    .into();
+            };
+            let request_bytes = collected_body.to_bytes();
 
             let archived_query_vector =
                 unsafe { access_unchecked::<ArchivedVec<f32>>(&request_bytes) };
@@ -247,25 +278,18 @@ pub(crate) async fn http_request_handler(
             let index_arc_clone = index_arc.clone();
 
             let search_result = index_arc_clone
-                .search(
-                    String::new(),
-                    Some(Embedding::F32(query_vector)),
-                    QueryType::Intersection,
-                    SearchMode::Vector {
+                .search(SearchRequest {
+                    query_string: "",
+                    query_vector: Some(QueryVector::VecF32(query_vector)),
+                    query_type_default: QueryType::Intersection,
+                    search_mode: SearchMode::Vector {
                         similarity_threshold: None,
                         ann_mode: AnnMode::Nprobe(15),
                     },
-                    false,
-                    0,
-                    10,
-                    ResultType::Topk,
-                    false,
-                    Vec::new(),
-                    Vec::new(),
-                    Vec::new(),
-                    Vec::new(),
-                    QueryRewriting::SearchOnly,
-                )
+                    length: 10,
+                    result_type: ResultType::Topk,
+                    ..Default::default()
+                })
                 .await;
 
             let mut docid_vector: Vec<u64> = Vec::new();
@@ -289,7 +313,9 @@ pub(crate) async fn http_request_handler(
             }
         }
 
-        ("api", "v1", "index", _, "query", _, &Method::POST) => {
+        ("api", "v1", "index", _, "query", _, method)
+            if *method == Method::POST || *method == Method::QUERY =>
+        {
             let Some(apikey) = apikey_header else {
                 return HttpServerError::Unauthorized.into();
             };
@@ -317,10 +343,13 @@ pub(crate) async fn http_request_handler(
             let index_arc_clone = index_arc.clone();
             drop(apikey_list_ref);
 
-            let request_bytes = req.into_body().collect().await.unwrap().to_bytes();
+            let Ok(collected_body) = req.into_body().collect().await else {
+                return HttpServerError::BadRequest("failed to read request body".to_string())
+                    .into();
+            };
+            let request_bytes = collected_body.to_bytes();
 
-            let search_request = match serde_json::from_slice::<SearchRequestObject>(&request_bytes)
-            {
+            let search_request = match serde_json::from_slice::<SearchRequest>(&request_bytes) {
                 Ok(search_request) => search_request,
                 Err(e) => {
                     return HttpServerError::BadRequest(e.to_string()).into();
@@ -373,8 +402,12 @@ pub(crate) async fn http_request_handler(
                 })
                 .unwrap_or_default();
 
+            let query_string;
+            let request_bytes;
             let search_request = if !params.is_empty() {
-                let query_string = if let Some(query_string) = params.get("query") {
+                query_string = if let Some(query_string) = params.get("query") {
+                    query_string.to_string()
+                } else if let Some(query_string) = params.get("query_string") {
                     query_string.to_string()
                 } else {
                     "".to_string()
@@ -404,7 +437,7 @@ pub(crate) async fn http_request_handler(
                     10
                 };
 
-                let realtime = if let Some(value) = params.get("realtime") {
+                let realtime = if let Some(value) = params.get("include_uncommitted") {
                     let Ok(realtime) = value.parse::<bool>() else {
                         return HttpServerError::BadRequest(
                             "realtime invalid or missing".to_string(),
@@ -428,27 +461,33 @@ pub(crate) async fn http_request_handler(
                     true
                 };
 
-                SearchRequestObject {
-                    query_string,
+                SearchRequest {
+                    query_string: &query_string,
                     query_vector: None,
                     enable_empty_query,
                     offset,
                     length,
                     result_type: ResultType::default(),
-                    realtime,
-                    highlights: Vec::new(),
+                    include_uncommitted: realtime,
                     field_filter: Vec::new(),
-                    fields: Vec::new(),
-                    distance_fields: Vec::new(),
                     query_facets: Vec::new(),
                     facet_filter: Vec::new(),
                     result_sort: Vec::new(),
                     query_type_default: QueryType::Intersection,
                     query_rewriting: QueryRewriting::SearchOnly,
                     search_mode: SearchMode::Lexical,
+                    return_documents: Some(DocumentOption {
+                        fields: Vec::new(),
+                        distance_fields: Vec::new(),
+                        highlights: Vec::new(),
+                    }),
                 }
             } else {
-                let request_bytes = req.into_body().collect().await.unwrap().to_bytes();
+                let Ok(collected_body) = req.into_body().collect().await else {
+                    return HttpServerError::BadRequest("failed to read request body".to_string())
+                        .into();
+                };
+                request_bytes = collected_body.to_bytes();
 
                 match request_bytes.is_empty() {
                     true => {
@@ -456,8 +495,8 @@ pub(crate) async fn http_request_handler(
                             .into();
                     }
                     false => {
-                        let search_request: SearchRequestObject =
-                            match serde_json::from_slice::<SearchRequestObject>(&request_bytes) {
+                        let search_request: SearchRequest =
+                            match serde_json::from_slice::<SearchRequest>(&request_bytes) {
                                 Ok(document_object) => document_object,
                                 Err(e) => {
                                     return HttpServerError::BadRequest(e.to_string()).into();
@@ -488,7 +527,11 @@ pub(crate) async fn http_request_handler(
                 return HttpServerError::RateLimitExceeded.into();
             }
 
-            let request_bytes = req.into_body().collect().await.unwrap().to_bytes();
+            let Ok(collected_body) = req.into_body().collect().await else {
+                return HttpServerError::BadRequest("failed to read request body".to_string())
+                    .into();
+            };
+            let request_bytes = collected_body.to_bytes();
 
             let create_index_request_object =
                 match serde_json::from_slice::<CreateIndexRequest>(&request_bytes) {
@@ -504,23 +547,12 @@ pub(crate) async fn http_request_handler(
             };
             let index_id = create_index_api(
                 &index_path,
-                create_index_request_object.index_name,
                 create_index_request_object.schema,
-                create_index_request_object.similarity,
-                create_index_request_object.tokenizer,
-                create_index_request_object.stemmer,
-                create_index_request_object.stop_words,
-                create_index_request_object.frequent_words,
-                create_index_request_object.ngram_indexing,
-                create_index_request_object.document_compression,
                 create_index_request_object.synonyms,
+                create_index_request_object.index_config,
                 force_shard_number,
                 apikey_object,
-                create_index_request_object.spelling_correction,
-                create_index_request_object.query_completion,
                 true,
-                create_index_request_object.clustering,
-                create_index_request_object.inference,
             )
             .await;
             drop(apikey_list_mut);
@@ -593,7 +625,11 @@ pub(crate) async fn http_request_handler(
                 INDEX_RUNTIME.block_on(async move { commit_index_api(&index_arc_clone).await })
             });
 
-            match task_result.join().unwrap() {
+            let join_result = match task_result.join() {
+                Ok(join_result) => join_result,
+                Err(_) => return HttpServerError::InternalServerError.into(),
+            };
+            match join_result {
                 Ok(status_object_json) => Ok(Response::new(BoxBody::new(Full::new(
                     status_object_json.to_string().into(),
                 )))),
@@ -716,7 +752,7 @@ pub(crate) async fn http_request_handler(
                 .get("date")
                 .and_then(|file_date| file_date.to_str().ok())
                 .and_then(|date_str| date_str.parse::<i64>().ok())
-                .unwrap_or_else(|| Utc::now().timestamp());
+                .unwrap_or_else(|| Timestamp::now().as_second());
 
             let file_path = req
                 .headers()
@@ -726,7 +762,11 @@ pub(crate) async fn http_request_handler(
                 .to_string();
             let file_path = Path::new(&file_path);
 
-            let request_bytes = req.into_body().collect().await.unwrap().to_bytes();
+            let Ok(collected_body) = req.into_body().collect().await else {
+                return HttpServerError::BadRequest("failed to read request body".to_string())
+                    .into();
+            };
+            let request_bytes = collected_body.to_bytes();
 
             let apikey_list_ref = apikey_list.read().await;
 
@@ -773,7 +813,11 @@ pub(crate) async fn http_request_handler(
             let index_arc_clone = index_arc.clone();
             drop(apikey_list_ref);
 
-            let request_bytes = req.into_body().collect().await.unwrap().to_bytes();
+            let Ok(collected_body) = req.into_body().collect().await else {
+                return HttpServerError::BadRequest("failed to read request body".to_string())
+                    .into();
+            };
+            let request_bytes = collected_body.to_bytes();
             let synonyms = match serde_json::from_slice::<Vec<Synonym>>(&request_bytes) {
                 Ok(create_index_request_object) => create_index_request_object,
                 Err(e) => {
@@ -817,7 +861,11 @@ pub(crate) async fn http_request_handler(
             let index_arc_clone = index_arc.clone();
             drop(apikey_list_ref);
 
-            let request_bytes = req.into_body().collect().await.unwrap().to_bytes();
+            let Ok(collected_body) = req.into_body().collect().await else {
+                return HttpServerError::BadRequest("failed to read request body".to_string())
+                    .into();
+            };
+            let request_bytes = collected_body.to_bytes();
             let synonyms = match serde_json::from_slice::<Vec<Synonym>>(&request_bytes) {
                 Ok(create_index_request_object) => create_index_request_object,
                 Err(e) => {
@@ -894,14 +942,19 @@ pub(crate) async fn http_request_handler(
             let index_arc_clone = index_arc.clone();
             drop(apikey_list_ref);
 
-            println!("start ingestsift3");
-            let start_time = Instant::now();
-
-            let request_bytes = req.into_body().collect().await.unwrap().to_bytes();
+            let Ok(collected_body) = req.into_body().collect().await else {
+                return HttpServerError::BadRequest("failed to read request body".to_string())
+                    .into();
+            };
+            let request_bytes = collected_body.to_bytes();
 
             let task_result = std::thread::spawn(move || {
                 INDEX_RUNTIME.block_on(async move {
-                    let request_string = str::from_utf8(&request_bytes).unwrap();
+                    let Ok(request_string) = str::from_utf8(&request_bytes) else {
+                        return serde_json::to_vec(&Err::<usize, String>(
+                            "request body is not valid UTF-8".to_string(),
+                        ));
+                    };
 
                     let status_object = if !request_string.trim().starts_with('[') {
                         let document_object = serde_json::from_str(request_string)?;
@@ -914,15 +967,14 @@ pub(crate) async fn http_request_handler(
                 })
             });
 
-            match task_result.join().unwrap() {
-                Ok(status_object_json) => {
-                    let search_time = start_time.elapsed().as_nanos() as i64;
-                    println!("finished ingestsift {} s.", search_time / 1_000_000_000);
-
-                    Ok(Response::new(BoxBody::new(Full::new(
-                        status_object_json.into(),
-                    ))))
-                }
+            let join_result = match task_result.join() {
+                Ok(join_result) => join_result,
+                Err(_) => return HttpServerError::InternalServerError.into(),
+            };
+            match join_result {
+                Ok(status_object_json) => Ok(Response::new(BoxBody::new(Full::new(
+                    status_object_json.into(),
+                )))),
                 Err(e) => HttpServerError::BadRequest(e.to_string()).into(),
             }
         }
@@ -943,8 +995,16 @@ pub(crate) async fn http_request_handler(
                 return HttpServerError::BadRequest("index_id invalid or missing".to_string())
                     .into();
             };
-            let request_bytes = req.into_body().collect().await.unwrap().to_bytes();
-            let request_string = str::from_utf8(&request_bytes).unwrap().trim();
+            let Ok(collected_body) = req.into_body().collect().await else {
+                return HttpServerError::BadRequest("failed to read request body".to_string())
+                    .into();
+            };
+            let request_bytes = collected_body.to_bytes();
+            let Ok(request_string) = str::from_utf8(&request_bytes) else {
+                return HttpServerError::BadRequest("request body is not valid UTF-8".to_string())
+                    .into();
+            };
+            let request_string = request_string.trim();
 
             let apikey_list_ref = apikey_list.read().await;
             let Some(apikey_object) = apikey_list_ref.get(&apikey_hash) else {
@@ -960,7 +1020,7 @@ pub(crate) async fn http_request_handler(
                 if p0 + 1 < request_string.len()
                     && let Some(p1) = request_string[p0 + 1..].find('{')
                 {
-                    request_string[p0 + 1..p1].find('[').is_some()
+                    request_string[p0 + 1..p0 + 1 + p1].find('[').is_some()
                 } else {
                     false
                 }
@@ -1056,7 +1116,11 @@ pub(crate) async fn http_request_handler(
                 return HttpServerError::BadRequest("doc_id invalid or missing".to_string()).into();
             };
 
-            let request_bytes = req.into_body().collect().await.unwrap().to_bytes();
+            let Ok(collected_body) = req.into_body().collect().await else {
+                return HttpServerError::BadRequest("failed to read request body".to_string())
+                    .into();
+            };
+            let request_bytes = collected_body.to_bytes();
 
             let get_document_request = if !request_bytes.is_empty() {
                 let get_document_request: GetDocumentRequest =
@@ -1133,7 +1197,13 @@ pub(crate) async fn http_request_handler(
                 }
 
                 Err(_) => {
-                    let request_bytes = req.into_body().collect().await.unwrap().to_bytes();
+                    let Ok(collected_body) = req.into_body().collect().await else {
+                        return HttpServerError::BadRequest(
+                            "failed to read request body".to_string(),
+                        )
+                        .into();
+                    };
+                    let request_bytes = collected_body.to_bytes();
 
                     if *request_bytes == *b"clear" {
                         let status_object = clear_index_api(&index_arc_clone).await;
@@ -1142,7 +1212,7 @@ pub(crate) async fn http_request_handler(
                             status_object_json.into(),
                         ))))
                     } else {
-                        match serde_json::from_slice::<SearchRequestObject>(&request_bytes) {
+                        match serde_json::from_slice::<SearchRequest>(&request_bytes) {
                             Ok(search_request) => {
                                 let status_object =
                                     delete_documents_by_query_api(&index_arc_clone, search_request)
@@ -1154,7 +1224,12 @@ pub(crate) async fn http_request_handler(
                                 ))))
                             }
                             Err(_) => {
-                                let request_string = str::from_utf8(&request_bytes).unwrap();
+                                let Ok(request_string) = str::from_utf8(&request_bytes) else {
+                                    return HttpServerError::BadRequest(
+                                        "request body is not valid UTF-8".to_string(),
+                                    )
+                                    .into();
+                                };
                                 let is_doc_vector = request_string.trim().starts_with('[');
                                 let status_object = if !is_doc_vector {
                                     let document_id = match serde_json::from_str(request_string) {
@@ -1193,7 +1268,9 @@ pub(crate) async fn http_request_handler(
             }
         }
 
-        ("api", "v1", "index", _, "doc_id", "", &Method::POST) => {
+        ("api", "v1", "index", _, "iterator", "", method)
+            if *method == Method::POST || *method == Method::QUERY =>
+        {
             let Some(apikey) = apikey_header else {
                 return HttpServerError::Unauthorized.into();
             };
@@ -1210,7 +1287,11 @@ pub(crate) async fn http_request_handler(
                     .into();
             };
 
-            let request_bytes = req.into_body().collect().await.unwrap().to_bytes();
+            let Ok(collected_body) = req.into_body().collect().await else {
+                return HttpServerError::BadRequest("failed to read request body".to_string())
+                    .into();
+            };
+            let request_bytes = collected_body.to_bytes();
 
             let get_iterator_request = if !request_bytes.is_empty() {
                 let get_iterator_request: GetIteratorRequest =
@@ -1250,7 +1331,7 @@ pub(crate) async fn http_request_handler(
             ))))
         }
 
-        ("api", "v1", "index", _, "doc_id", "", &Method::GET) => {
+        ("api", "v1", "index", _, "iterator", "", &Method::GET) => {
             let Some(apikey) = apikey_header else {
                 return HttpServerError::Unauthorized.into();
             };
@@ -1382,17 +1463,25 @@ pub(crate) async fn http_request_handler(
             if apikey_header != master_apikey_base64 {
                 return HttpServerError::Unauthorized.into();
             };
-            let request_bytes = req.into_body().collect().await.unwrap().to_bytes();
-            let apikey_quota_object = match serde_json::from_slice(&request_bytes) {
-                Ok(apikey_quota_object) => apikey_quota_object,
-                Err(e) => {
-                    return Ok(status(StatusCode::BAD_REQUEST, e.to_string()));
-                }
+            let Ok(collected_body) = req.into_body().collect().await else {
+                return HttpServerError::BadRequest("failed to read request body".to_string())
+                    .into();
             };
+            let request_bytes = collected_body.to_bytes();
+            let apikey_quota_object: ApikeyQuotaObject =
+                match serde_json::from_slice(&request_bytes) {
+                    Ok(apikey_quota_object) => apikey_quota_object,
+                    Err(e) => {
+                        return Ok(status(StatusCode::BAD_REQUEST, e.to_string()));
+                    }
+                };
 
             let mut apikey = [0u8; 32];
-            SysRng.try_fill_bytes(&mut apikey).unwrap();
+            if !apikey_quota_object.demo {
+                SysRng.try_fill_bytes(&mut apikey).unwrap();
+            }
             let api_key_base64 = general_purpose::STANDARD.encode(apikey);
+
             let mut apikey_list_mut = apikey_list.write().await;
             create_apikey_api(
                 &index_path,
@@ -1419,7 +1508,11 @@ pub(crate) async fn http_request_handler(
             if apikey_header != master_apikey_base64 {
                 return HttpServerError::Unauthorized.into();
             };
-            let request_bytes = req.into_body().collect().await.unwrap().to_bytes();
+            let Ok(collected_body) = req.into_body().collect().await else {
+                return HttpServerError::BadRequest("failed to read request body".to_string())
+                    .into();
+            };
+            let request_bytes = collected_body.to_bytes();
 
             let request_object: DeleteApikeyRequest = match serde_json::from_slice(&request_bytes) {
                 Ok(request_object) => request_object,
@@ -1531,16 +1624,16 @@ pub(crate) async fn http_server(
                                 let apikey_list = apikey_list.clone();
                                 let force_shard_number = force_shard_number;
                                 async move {
-                                    let t: Result<_, Infallible> = http_request_handler(
+                                    let response = http_request_handler(
                                         index_path,
                                         apikey_list,
                                         request,
                                         remote_address,
                                         force_shard_number,
                                     )
-                                    .await;
+                                    .await?;
 
-                                    t
+                                    Ok::<_, Infallible>(with_cors_headers(response))
                                 }
                             }),
                         )

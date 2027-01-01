@@ -1,64 +1,81 @@
-
-<img src="assets/logo.png" width="450" alt="Logo"><br>
-[![Crates.io](https://img.shields.io/crates/v/seekstorm.svg)](https://crates.io/crates/seekstorm)
-[![Downloads](https://img.shields.io/crates/d/seekstorm.svg?style=flat-square)](https://crates.io/crates/seekstorm)
-[![Documentation](https://docs.rs/seekstorm/badge.svg)](https://docs.rs/seekstorm)
-[![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](https://github.com/SeekStorm/SeekStorm?tab=Apache-2.0-1-ov-file#readme)
-[![Docker](https://img.shields.io/docker/pulls/wolfgarbe/seekstorm_server)](https://hub.docker.com/r/wolfgarbe/seekstorm_server)
-[![Roadmap](https://img.shields.io/badge/Roadmap-2026-DA7F07.svg)](#roadmap)
-<p>
-  <a href="https://seekstorm.com">Website</a> | 
-  <a href="https://seekstorm.github.io/search-benchmark-game/">Benchmark</a> | 
-  <a href="https://deephn.org/">Demo</a> | 
-  <a href="#documentation">Library Docs</a> | 
-  <a href="https://seekstorm.github.io/documentation/">Server Docs</a> |
-  <a href="https://github.com/SeekStorm/SeekStorm/blob/main/src/seekstorm_server/README.md">Server Readme</a> |
-  <a href="#roadmap">Roadmap</a> | 
-  <a href="https://seekstorm.com/blog/">Blog</a> | 
-  <a href="https://x.com/seekstorm">Twitter</a>
+<p align="center">
+  <img src="assets/logo.png" width="380" alt="SeekStorm">
 </p>
 
----
+<h3 align="center">
+Sub-millisecond lexical, vector &amp; hybrid search in Rust.<br>
+Embed as a library, run as a multi-tenant server, or give your agents search via MCP.
+</h3>
 
-**SeekStorm**: **sub-millisecond**, native **vector** & **lexical search** - **in-process library** & **multi-tenancy server**, in **Rust**.
+<p align="center">
+  <a href="https://github.com/SeekStorm/SeekStorm/stargazers"><img src="https://img.shields.io/github/stars/SeekStorm/SeekStorm?style=flat-square" alt="GitHub stars"></a>
+  <a href="https://news.ycombinator.com/item?id=42295792"><img src="https://img.shields.io/badge/Hacker%20News-245%20points-FF6600?style=flat-square&logo=data:image/svg%2bxml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI+PHJlY3Qgd2lkdGg9IjI0IiBoZWlnaHQ9IjI0IiBmaWxsPSIjRkY2NjAwIi8+PHBhdGggZmlsbD0iI2ZmZiIgZD0iTTUuNSA0aDMuMmwzLjMgNi4yTDE1LjMgNGgzLjJsLTUgOS4zVjIwaC0zdi02Ljd6Ii8+PC9zdmc+Cg==" alt="Hacker News, 245"></a>
+  <a href="https://crates.io/crates/seekstorm"><img src="https://img.shields.io/crates/v/seekstorm.svg?style=flat-square" alt="Crates.io"></a>
+  <a href="https://crates.io/crates/seekstorm"><img src="https://img.shields.io/crates/d/seekstorm.svg?style=flat-square" alt="Downloads"></a>
+  <a href="https://docs.rs/seekstorm"><img src="https://docs.rs/seekstorm/badge.svg" alt="docs.rs"></a>
+  <a href="https://hub.docker.com/r/wolfgarbe/seekstorm_server"><img src="https://img.shields.io/docker/pulls/wolfgarbe/seekstorm_server?style=flat-square" alt="Docker"></a>
+  <a href="https://github.com/SeekStorm/SeekStorm?tab=Apache-2.0-1-ov-file#readme"><img src="https://img.shields.io/badge/License-Apache%202.0-blue.svg?style=flat-square" alt="Apache 2.0"></a>
+  <a href="#roadmap"><img src="https://img.shields.io/badge/Roadmap-2026-DA7F07.svg" alt="Roadmap 2026"></a>
+</p>
 
-Development started in 2015, in [production](https://seekstorm.com) since 2020, Rust port in 2023, open sourced in 2024, work in progress.
+<p align="center">
+  <a href="https://seekstorm.com">Website</a> ·
+  <a href="https://deephn.org/">Live demo</a> ·
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#benchmarks">Benchmarks</a> ·
+  <a href="https://docs.rs/seekstorm">Docs</a> ·
+  <a href="https://seekstorm.com/documentation/">REST API</a> ·
+  <a href="https://seekstorm.com/blog/">Blog</a> ·
+  <a href="https://discord.gg/FHCZbQwRE">Discord</a> ·
+  <a href="https://x.com/seekstorm">X</a>
+</p>
 
-SeekStorm is open source licensed under the [Apache License 2.0](https://github.com/SeekStorm/SeekStorm?tab=Apache-2.0-1-ov-file#readme)
+<!-- TODO: replace this screenshot with a 10-15 s GIF (e.g. assets/demo.gif): type a query, results appear instantly -->
+<p align="center">
+  <a href="https://raw.githubusercontent.com/SeekStorm/SeekStorm/main/assets/hybrid_search_server_console_web_ui.png">
+    <img src="https://raw.githubusercontent.com/SeekStorm/SeekStorm/main/assets/hybrid_search_server_console_web_ui.png" width="800"
+         alt="Hybrid search over 5M Wikipedia articles, with the SeekStorm server console and web UI">
+  </a>
+  <br>
+  <sub><em>5M Wikipedia articles · 16.6M vectors · hybrid search (click to enlarge)</em></sub>
+</p>
 
-Blog Posts: 
-- [SeekStorm is now Open Source](https://seekstorm.com/blog/sneak-peek-seekstorm-rust/)
-- [SeekStorm gets Faceted search, Geo proximity search, Result sorting](https://seekstorm.com/blog/faceted_search-geo-proximity-search/)
-- [SeekStorm sharded index architecture - using a multi-core processor like a miniature data center](https://seekstorm.com/blog/SeekStorm-sharded-index-architecture/)
-- [N-gram index for faster phrase search: latency vs. size](https://seekstorm.com/blog/n-gram-indexing-for-faster-phrase-search/)
-- [Typo-tolerant Query auto-completion - derived from indexed documents](https://seekstorm.com/blog/query-auto-completion-(QAC)/)
-- [SeekStorm 3.0 adds vector search & hybrid search](https://seekstorm.com/blog/seekstorm-adds-vector_search-hybrid-search/)
 
-### SeekStorm high-performance search library
+In [production](https://seekstorm.com) since 2020. Open source under the [Apache License 2.0](https://github.com/SeekStorm/SeekStorm?tab=Apache-2.0-1-ov-file#readme). Independent &amp; bootstrapped, no VC.
 
-#### Hybrid search
-* Internally, SeekStorm uses [**two separate, first-class, native index architectures**](ARCHITECTURE.md#architecture) for **vector search** and **keyword search**. Two native cores, not just a retrofit, add-on layer.
-* SeekStorm doesn’t try to make one index do everything. It runs two native search engines and lets the query planner decide how to combine them.
-* Two **native** index architectures under one roof:
-  - **Lexical search**: an inverted index optimized for lexical relevance, 
-  - **Vector search**: an ANN index optimized for vector similarity.
-* Both are first-class engines, integrated at the query planner level.
-  - Query planner with multiple QueryModes and FusionTypes
-  - **Per query choice** of lexical search, **vector search**, or **hybrid search**.
-* Separate internal index, storage layouts, indexing, search, scoring, top-k candidates - unified query planner and result fusion (Reciprocal Rank Fusion - RRF).
-* But the user is fully shielded from the complexity, as if it was only a single index.
-* Enables pure lexical, pure vector or hybrid search (exhaustive, not only re-ranking of preliminary candidates). 
+**From the author of** [SymSpell](https://github.com/wolfgarbe/SymSpell) ![stars](https://img.shields.io/github/stars/wolfgarbe/SymSpell?style=flat-square&label=%E2%98%85) (typo tolerance),
+[PruningRadixTrie](https://github.com/wolfgarbe/PruningRadixTrie) ![stars](https://img.shields.io/github/stars/wolfgarbe/PruningRadixTrie?style=flat-square&label=%E2%98%85) (auto complete) and
+[WordSegmentationTM](https://github.com/wolfgarbe/WordSegmentationTM) ![stars](https://img.shields.io/github/stars/wolfgarbe/WordSegmentationTM?style=flat-square&label=%E2%98%85) (word segmentation).
+
+| | |
+|---|---|
+| ⚡ **Fast** | **306 µs** average lexical latency: **11x lower** latency and **20x lower P99** than Lucene. All query types, single field, 5M Wikipedia docs, [details](#benchmarks). |
+| 🔀 **Native hybrid** | Two first-class engines (inverted index + IVF ANN) behind one query planner. Lexical, vector or hybrid **per query**, fused with Reciprocal Rank Fusion (RRF). Filters &amp; facets are active *during* vector &amp; lexical search. |
+| 🔤 **Lexical search** | BM25F and BM25F_Proximity, intersection / union / phrase / NOT queries, 6 tokenizers incl. Chinese word segmentation, stemming for 39 languages, N-gram phrase indexing, Block-max WAND and Maxscore. |
+| 📐 **Vector search** | Multi-vector indexing, embedded Model2Vec inference or bring-your-own embeddings, F32 / I8, cosine / dot / Euclidean, TurboQuant and scalar quantization, sentence-aware chunking, sharded leveled IVF index. |
+| ⏱️ **Real-time** | True real-time, not near-real-time: every document is searchable immediately, even before and during commit. No segment merges, no JIT warm-up, no GC pauses. |
+| 🔎 **Search features** | Faceting (string and numeric range facets, histogram), sorting, result boosting, geo proximity search, typo tolerance, query completion, instant search, KWIC highlighting, synonyms. |
+| 📈 **Scales on one box** | Billion-scale indices with low latency and low RAM consumption, unlimited fields, field length and index size. 35K docs/sec indexing on a laptop, RAM or memory-mapped files. SIMD on x86-64 (AVX2) and AArch64 (NEON). Windows, Linux, macOS. |
+| 🔁 **Portable index** | The same binary index works in the library, the server and the cloud. No re-indexing, no lock-in. [More](#portable-index-library--server--cloud) |
+| 🤖 **Agent-ready** | Built-in [MCP server](#mcp-server-for-ai-agents) for RAG and agentic search. |
+| 🖥️ **Server & SDKs** | REST API with CORS, multi-tenancy, embedded web UI, CSV / JSON / NDJSON / PDF ingestion, Docker image. Client SDKs for Python, TypeScript, Rust, C#, Java. |
+
+> **About "sub-millisecond":** it refers to *average* latency. Lexical search average latency is 0.3 ms on 5M Wikipedia documents, P99 is 0.8-6.8 ms depending on query type.
+> Vector search is sub-millisecond on SIFT1M-sized indices (188 µs at 95% recall@10), but not at larger scale:
+> 2.7 ms on 16M Wikipedia vectors and 3.2 ms on GIST1M (960 dimensions), both at 95% recall@10. [All numbers](#benchmarks)
+
+<details>
+<summary>Full feature list</summary>
 
 #### Architecture
 * *Fast* sharded indexing: 35K docs/sec = 3 billion docs/day on a laptop.
-* *Fast* sharded search: [7x faster query latency, 17x faster tail latency (P99)](#benchmarks) for lexical search.
+* *Fast* sharded search: [11x lower query latency and 20x lower tail latency (P99) than Lucene](#benchmarks), for lexical search.
 * Billion-scale index
 * Index either in RAM or memory mapped files
 * Cross-platform (Windows, Linux, MacOS)
 * SIMD (Single Instruction, Multiple Data) hardware acceleration support,  
   both for x86-64 (AMD64 and Intel 64) and AArch64 (ARM, Apple Silicon).
 * Single-machine scalability: serving thousands of concurrent queries with low latency from a single commodity server without needing clusters or proprietary hardware accelerators.
-* 100% human 😎 craftsmanship - No AI 🤖 was forced into vibe coding/AI slop.
 
 #### Vector Features
 * **Multi-Vector indexing**: both from multiple fields and from multiple chunks per field.
@@ -69,8 +86,8 @@ Blog Posts:
 * **TurboQuant** (TQ) and affine **Scalar Quantization** (SQ).
 * **Chunking** that respects **sentence boundaries** and **Unicode segmentation** for multilingual text.
 * **K-Medoid clustering**: PAM (Partition Around Medoids) with actual data points as centers.
-* **Sharded and leveled IVF index**.
-* **Approximate Nearest Neighbor Search** (ANNS) in an **Leveled IVF index**.
+* **Sharded and leveled IVF index**: no data drift &amp; retraining, linear cluster cost, parallelizable.
+* **Approximate Nearest Neighbor Search** (ANNS) in a **Leveled IVF index**.
 * All **field filters** are directly active **during vector search**, not just as post-search filtering step.
 * SIMD (AVX2) acceleration for vector quantization and similarity calculation.
 
@@ -88,6 +105,7 @@ Blog Posts:
 #### General Features
 * **True real-time search**, both for **vector search** and **lexical search**, with negligible performance impact
 * Incremental indexing
+* MCP server for agentic search
 * Unlimited field number, field length & index size
 * Compressed document store: ZStandard
 * Field filtering
@@ -117,9 +135,9 @@ Blog Posts:
 + Vector (**externally generated embeddings**)
 
 #### Query types
-+ OR  disjunction  union
-+ AND conjunction intersection
-+ ""  phrase
++ | OR  disjunction  union
++ \+ AND conjunction intersection
++ ""  Phrase
 + \-   NOT
 
 #### Result types
@@ -129,129 +147,166 @@ Blog Posts:
 
 ### SeekStorm multi-tenancy search server 
 
-* Index and search via [RESTful API](https://github.com/SeekStorm/SeekStorm/blob/main/src/seekstorm_server#rest-api-endpoints) with CORS.
+* Index and search via [RESTful API](https://github.com/SeekStorm/SeekStorm/blob/main/seekstorm_server/README.md#rest-api) with CORS.
 * Ingest local data files in [CSV](https://en.wikipedia.org/wiki/Comma-separated_values), [JSON](https://en.wikipedia.org/wiki/JSON), [Newline-delimited JSON](https://github.com/ndjson/ndjson-spec) (ndjson), and [Concatenated JSON](https://en.wikipedia.org/wiki/JSON_streaming) formats via console command.  
 * Ingest local PDF files via console command (single file or all files in a directory).
 * Multi-tenancy index management.
 * API-key management.
-* [Embedded web server and web UI](https://github.com/SeekStorm/SeekStorm/blob/main/src/seekstorm_server#open-embedded-web-ui-in-browser) to search and display results from any index without coding.
+* [Embedded web server and web UI](https://github.com/SeekStorm/SeekStorm/blob/main/seekstorm_server/README.md#open-embedded-web-ui-in-browser) to search and display results from any index without coding.
 * Web UI with query auto correction, query auto-completion, instant search, keyword highlighting, histogram, date filter, faceting, result sorting, document preview (as demo, for testing, as template).
-* Code first OpenAPI generated [REST API documentation](https://seekstorm.github.io/documentation/)
+* Code first OpenAPI generated [REST API documentation](https://seekstorm.com/documentation/)
 * Cross-platform: runs on Linux, Windows, and macOS (other OS untested).
 * Docker file and container image at [Docker Hub](https://hub.docker.com/r/wolfgarbe/seekstorm_server)
+* Client libraries/SDK in Rust, Python, C#, Java, TypeScript.
+
+</details>
+
+---
+
+## Quick start
+
+### Server (Docker)
+
+```bash
+docker run -ti -p "8000:80" -v "$(pwd)/seekstorm_storage:/seekstorm_index:z" wolfgarbe/seekstorm_server
+```
+
+Then open the embedded web UI at [http://127.0.0.1:8000](http://127.0.0.1:8000).
+Index and search via the [REST API](https://seekstorm.com/documentation/), or follow the [Wikipedia tutorial](#demos) to ingest data and search it in the web UI.
+
+&#x26A0; Set the `MASTER_KEY_SECRET` environment variable to a secret (e.g. add `-e MASTER_KEY_SECRET=<your-secret>` to the command above), otherwise your generated API keys will be compromised.
+
+### MCP server for AI agents
+
+```bash
+cargo install seekstorm_mcp_server
+```
+
+Add it to your MCP client configuration (Claude Desktop, Cursor, ...):
+
+```json
+{
+  "mcpServers": {
+    "seekstorm": {
+      "command": "seekstorm_mcp_server",
+      "env": { "SEEKSTORM_INDEX_PATH": "/path/to/seekstorm-index" }
+    }
+  }
+}
+```
+
+The MCP server runs as a child process over stdio and embeds SeekStorm directly: no server process or network connection required.
+If no index exists at `SEEKSTORM_INDEX_PATH`, one is created with a default schema (`title`, `body`, `path`).
+It exposes lexical, vector and hybrid `search`, plus document indexing, JSON/NDJSON ingestion, PDF indexing and index management as MCP tools.
+See the [MCP server README](seekstorm_mcp_server/README.md) for the full tool list and configuration, and [AI agents, RAG and MCP explained](https://seekstorm.com/ai_agent_rag_mcp) for background.
+
+### Rust library
+
+```bash
+cargo add seekstorm serde_json
+cargo add tokio --features full
+```
+
+```rust ,no_run
+use std::path::Path;
+use seekstorm::prelude::*;
+
+#[tokio::main]
+async fn main() {
+    // 1. Schema: which fields exist and how they are indexed
+    let schema= vec![SchemaField::new("title"), SchemaField::new("body")];
+
+    // 2. Create the index
+    let index_config = IndexConfig::new("quickstart");
+    let mut index_arc = create_index(Path::new("./seekstorm_index"), index_config, &schema, &[]).await.unwrap();
+
+    // 3. Index documents
+    let docs = serde_json::from_str(r#"[{"title":"title1 test","body":"body1"}, {"title":"title2","body":"body2 test"}]"#).unwrap();
+    index_arc.index_documents(docs).await;
+    index_arc.commit().await;
+
+    // 4. Search
+    let result_object = index_arc.search(SearchRequest::new("test")).await;
+
+    // 5. Display results
+    for doc in result_object.documents.iter() {println!("document {:?}", doc);}
+    println!( "result counts {} {}", result_object.count, result_object.count_total);
+}
+```
+All IndexConfig and SearchRequest fields have sensible defaults. See [IndexConfig](https://docs.rs/seekstorm/latest/seekstorm/index/struct.IndexConfig.html) for tokenizer, stemmer, query completion, spelling correction and [SearchRequest](https://docs.rs/seekstorm/latest/seekstorm/search/struct.SearchRequest.html) for search modes, query types, result types, query rewriting and more.
+
+Vector search, hybrid search, facets and more: see [Usage of the library](#usage-of-the-library).
+
+> ⭐ If SeekStorm looks useful, a star helps other developers find it.
+
+---
+
+## What can you build?
+
+* **Search for your app or site**: product and site search with facets, typo tolerance, query completion and instant search.
+* **RAG and agent retrieval**: hybrid search over [MCP](#mcp-server-for-ai-agents), searchable the moment a document is indexed.
+* **Search over your own data**: JSON, CSV, NDJSON and PDF, e.g. an English Wikipedia search engine in 5 steps ([tutorial](#demos)).
+* **Search inside your application**: embed the library, no server to run.
+* **Instant search UIs**: build on the InstantSearch widgets, or keep your existing Algolia InstantSearch frontend and swap only the backend with the [adapter](https://github.com/SeekStorm/seekstorm-instantsearch-adapter).
+
+More in [Search API use cases](https://seekstorm.com/search-api-use-cases) and [Search API features](https://seekstorm.com/search-api-features).
 
 ---
 
 ## Why SeekStorm?
 
-**Twin-core native vector & keyword search**  
-[Two separate, first-class, native index architectures](ARCHITECTURE.md#architecture) for **vector search** and **keyword search** under one roof.  
-A query planner with 8 dedicated QueryModes and FusionTypes automatically decide how to combine the results for maximum query understanding.
+**Twin-core native vector & keyword search**
+[Two separate, first-class, native index architectures](ARCHITECTURE.md#architecture) for **vector search** and **keyword search** under one roof ensures **hybrid search** with **maximum performance**.
+A query planner with dedicated QueryModes and FusionTypes automatically decide how to combine the results for maximum query understanding.
 
-**Performance**  
-Lower latency, higher throughput, lower cost & energy consumption, esp. for multi-field and concurrent queries.  
-Low tail latencies ensure a smooth user experience and prevent loss of customers and revenue.  
-While some rely on proprietary hardware accelerators (FPGA/ASIC) or clusters to improve performance,  
+**Performance**
+Lower latency, higher throughput, lower cost & energy consumption, esp. for multi-field and concurrent queries.
+Low tail latencies ensure a smooth user experience and prevent loss of customers and revenue.
+While some rely on proprietary hardware accelerators (FPGA/ASIC) or clusters to improve performance,
 SeekStorm achieves a similar boost algorithmically on a single commodity server.
 
-**Consistency**  
-No unpredictable query latency during and after large-volume indexing as SeekStorm doesn't require resource-intensive segment merges.  
-Stable latencies - no cold start costs due to just-in-time compilation, no unpredictable garbage collection delays.  
+**Consistency**
+No unpredictable query latency during and after large-volume indexing as SeekStorm doesn't require resource-intensive segment merges.
+Stable latencies - no cold start costs due to just-in-time compilation, no unpredictable garbage collection delays.
 
-**Scaling**  
-Maintains low latency, high throughput, and low RAM consumption even for billion-scale indices.  
+**Scaling**
+Maintains low latency, high throughput, and low RAM consumption even for billion-scale indices.
 Unlimited field number, field length & index size.
 
-**Relevance**  
+**Relevance**
 Term proximity ranking provides more relevant results compared to BM25.
 
-**Real-time**  
+**Real-time**
 True real-time search, as opposed to NRT: every indexed document is immediately searchable, even before and during commit.
 
-## Benchmarks
-
-### Lexical Search
-
-<img src="assets/search_benchmark_game1.png" width="800" alt="Benchmark">
-<br>
-<br>
-<img src="assets/search_benchmark_game2.png" width="800" alt="Benchmark">
-<br>
-<br>
-<img src="assets/search_benchmark_game3.png" width="800" alt="Benchmark">
-<br>
-<br>
-<img src="assets/ranking.jpg" width="800" alt="Ranking">
-
-*the who: vanilla BM25 ranking vs. SeekStorm proximity ranking*<br><br>
-
-**Methodology**  
-Comparing different open-source search engine libraries (BM25 lexical search) using the open-source **search_benchmark_game** developed by [Tantivy](https://github.com/quickwit-oss/search-benchmark-game/) and [Jason Wolfe](https://github.com/jason-wolfe/search-index-benchmark-game).
-
-**Benefits**
-+ using a proven open-source benchmark used by other search libraries for comparability
-+ adapters written mostly by search library authors themselves for maximum authenticity and faithfulness
-+ results can be replicated by everybody on their own infrastructure
-+ detailed results per query, per query type and per result type to investigate optimization potential
-
-**Detailed benchmark results**
-https://seekstorm.github.io/search-benchmark-game/
-
-**Benchmark code repository**
-https://github.com/SeekStorm/search-benchmark-game/
-
-See our **blog posts** for more detailed information: [SeekStorm is now Open Source](https://seekstorm.com/blog/sneak-peek-seekstorm-rust/) and [SeekStorm gets Faceted search, Geo proximity search, Result sorting](https://seekstorm.com/blog/faceted_search-geo-proximity-search/)
-
-### Vector search
-
-<img src="assets/vector_search_benchmark.png" width="800" alt="Benchmark">
-<br>
-<br>
-
-#### [SIFT1M dataset](http://corpus-texmex.irisa.fr/) 1 million vectors, 128 dimensions, f32 precision, Euclidean  
-- 8-bit Scalar Quantization, nprobe=16 -> recall@10=95%, average latency=188 microseconds  
-- 8-bit Scalar Quantization, nprobe=33 -> recall@10=99%, average latency=302 microseconds  
-
-<br>
-
-#### [GIST1M dataset](http://corpus-texmex.irisa.fr/) 1 million vectors, 960 dimensions, f32 precision, Euclidean  
-- 8-bit Scalar Quantization, nprobe=38 -> recall@10=95%, average latency=3,198 microseconds  
-- 8-bit Scalar Quantization, nprobe=80 -> recall@10=98%, average latency=5,737 microseconds  
+**How hybrid search works**
+SeekStorm doesn't try to make one index do everything. It runs two native engines, an inverted index for lexical relevance and an ANN (IVF) index for vector similarity, each with its own storage layout, indexing, search, scoring and top-k candidates.
+A unified query planner (QueryModes and FusionTypes, including Reciprocal Rank Fusion) combines them per query: pure lexical, pure vector, or hybrid. Hybrid search is exhaustive, not just re-ranking of preliminary candidates.
+You are shielded from the complexity, as if it was a single index. See [ARCHITECTURE.md](ARCHITECTURE.md#architecture) and  [architecture page](https://seekstorm.com/architecture).
 
 
-[Benchmark code](#vector-search-sift1m-dataset)
-
-### Benchmark vector search vs. lexical search (Wikipedia)
-
-There are benchmarks of vector search engines, and benchmarks of lexical search engines.  
-But seeing the latency of lexical search and vector search stacked up against each other might offer some unique insight.
-
-<img src="assets/vector_lexical_benchmark.png" width="800" alt="Benchmark">
-<br>
-<br>
-
-**English Wikipedia**: 5 million documents, 16 million vectors  
-Lexical: 2 fields, top10, BM25, average latency	305 microseconds  
-Vector: 2 fields, nprobe=68 -> recall@10=95%, average latency 2,700 microseconds  
-Vector: 2 fields, nprobe=200 -> recall@10=99%, average latency 6,370 microseconds  
-Using [Model2Vec from MinishLab](https://github.com/MinishLab/model2vec-rs): PotionBase2M, chunks: 1000 byte 
-
-We are using the **English Wikipedia** data (*5 million entries*) and queries (*300 intersection queries*) derived from the **AOL query dataset**, both from [Tantivy’s search-benchmark-game](https://github.com/quickwit-oss/search-benchmark-game/).
-
-### Why latency matters
-
-* Search speed might be good enough for a single search. Below 10 ms people can't tell latency anymore. Search latency might be small compared to internet network latency.
-* But search engine performance still matters when used in a server or service for many concurrent users and requests for maximum scaling, throughput, low processor load, and cost.
-* With performant search technology, you can serve many concurrent users at low latency with fewer servers, less cost, less energy consumption, and a lower carbon footprint.
-* It also ensures low latency even for complex and challenging queries: instant search, fuzzy search, faceted search, and union/intersection/phrase of very frequent terms.
-* Local search performance matters, e.g. when many local queries are spawned for reranking, fallback/refinement queries, fuzzy search, data mining or RAG befor the response is transferred back over the network.
-* Besides average latencies, we also need to reduce tail latencies, which are often overlooked but can cause loss of customers, revenue, and a bad user experience.
-* It is always advisable to engineer your search infrastructure with enough performance headroom to keep those tail latencies in check, even during periods of high concurrent load.
-* Also, even if a human user might not notice the latency, it still might make a big difference in autonomous stock markets, defense applications or RAG which requires multiple queries.
-
+```mermaid
+flowchart TD
+    Q["Query: lexical / vector / hybrid"] --> P["Query planner"]
+    P --> L["Lexical engine<br/>inverted index, BM25F"]
+    P --> V["Vector engine<br/>leveled IVF, ANN"]
+    L --> F["Result fusion<br/>RRF"]
+    V --> F
+    F --> R["Final ranked results"]
+```
 ---
 
-## Keyword search remains a core building block in the advent of vector search and LLMs
+## Why hybrid search?
+
+Because lexical search and vector search **complement each other**. Combining them improves result quality by combining their strengths while compensating their shortcomings.
+
+* **Lexical search** is fast, precise, exact, and language independent, but unable to deal with meaning and semantic similarity.
+* **Vector search** understands similarity, but is language dependent, can't deal with new or rare terms it wasn't trained for, and is slower and more expensive.
+
+**Vector search is not a replacement for keyword search, but a complementary addition.**
+
+<details>
+<summary>Keyword search vs. vector search: the long version</summary>
 
 Despite what the hype-cycles https://www.bitecode.dev/p/hype-cycles want you to believe, keyword search is not dead, as NoSQL wasn't the death of SQL.
 
@@ -330,6 +385,382 @@ Vector search enables you to search not only for similar text, but for everythin
 
 > **Vector search is not a replacement for keyword search, but a complementary addition** - best to be used within a hybrid solution where the strengths of both approaches are combined. **Keyword search is not outdated, but time-proven**.
 
+</details>
+
+---
+
+## Architecture - under the hood
+
+* **A shard per processor core.** Search engines shard an index across servers. SeekStorm applies the same principle one level down, so a CPU works like a miniature data center. Shards are lock-free, a query fans out to all shards in parallel, and the aggregated top-k is re-scored with global document frequencies and average document length, so BM25 ranking stays consistent across shards. Measured on 5 million Wikipedia documents: roughly **4-6x faster indexing and 3x lower query latency** than a non-sharded index.
+* **Leveled index.** Documents accumulate in RAM. Every 64k documents per shard form a level that is committed to disk and becomes immutable. Lexical and vector indices use the same layout, which is why there are no segment merges.
+* **N-gram indexing for phrase search.** Bigrams and trigrams of frequent terms are indexed directly, moving the intersection and the position check from query time to index time. Phrase queries improved by **2.18x in mean latency and 7.63x at p99.9**, with some individual queries up to three orders of magnitude faster, while BM25 scores stay almost identical.
+* **Lexical engine.** Document-at-a-time processing, SIMD-accelerated (AVX2 / NEON) roaring-bitmap intersection and union, galloping intersection, and a faster-than-Block-Max-WAND top-k union for early termination.
+* **Vector engine.** An IVF index per level and shard, clustered with K-Medoid (PAM) instead of K-Means: cluster centers are actual data points. `nprobe` controls the recall/latency trade-off. Field filters are applied during the ANN search, not afterwards. **No data drift** &amp; medoid retraining, **cluster cost stays linear** with index size, parallelizable indexing &amp; search. No massive number of medoids and vectors of a global ANN index in RAM.
+* **Plain on-disk layout.** API key → index → shard → level, with `index.bin`, `vector.bin`, `facet.bin` and a Zstandard-compressed `docstore.bin`. No external dependencies.
+
+More in [ARCHITECTURE.md](ARCHITECTURE.md#architecture) and on the [architecture page](https://seekstorm.com/architecture).
+
+---
+
+## Portable index: library ↔ server ↔ cloud
+
+The same binary index works everywhere: embed the `seekstorm` library in your app, run the multi-tenancy server on your own infrastructure, or let [SeekStorm Cloud](https://seekstorm.com) run it for you.
+No re-indexing, no export/import, and you can move in either direction. No vendor lock-in.
+
+* An index is a plain directory tree of self-contained files, no database engine needed. Backup and restore is a file copy.
+* The index runs fully in RAM or memory-mapped. Both modes share one file format, so an existing index can switch access mode at any time.
+
+---
+
+## Benchmarks
+
+### Lexical search (Wikipedia)
+
+<img src="https://raw.githubusercontent.com/SeekStorm/SeekStorm/main/assets/search_benchmark_game.png" width="800" alt="Query latency in µs: Lucene vs. Tantivy vs. Infino vs. SeekStorm">
+
+5 million English Wikipedia documents, result type TOP_10_COUNT, via the [search_benchmark_game](https://github.com/SeekStorm/search-benchmark-game/) (Lucene 10.6.1-bp, Tantivy 0.27, Infino 0.13.6, SeekStorm 5.4.1).
+<!-- CPU / RAM / OS of the benchmark machine: https://github.com/SeekStorm/search-benchmark-game/#benchmark-environment -->
+
+| Query type, single field | **SeekStorm (µs, factor)** |  Lucene (µs, factor) | Tantivy (µs, factor) | Infino (µs, factor) |
+|---|---:|---:|---:|---:|
+| **all queries**, average latency | **256** : **1.0x** | 2,869 : **11.2x**| 1,906 : **7.4x** | 967 : **3.8x** |
+| **all queries**, tail latency (P99) | **1,822** : **1.0x** |  36,225 : **19.9x** | 22,016 : **12.1x** | 9,988 : **5.5x** |
+
+SeekStorm is **11.2x** lower in average latency and **19.9x** lower at P99 than Lucene.
+Detailed results per query: [single-field](https://seekstorm.github.io/search-benchmark-game-singlefield/)
+
+<details>
+<summary>Average latency and P99 per query category (µs)</summary>
+
+**Average latency**
+
+| Query type, single field | SeekStorm<br>µs, factor |  Lucene<br>µs, factor | Tantivy<br>µs, factor | Infino<br>µs, factor |
+|---|---:|---:|---:|---:|
+| all, single field             | 256 : **1.0x** |  2,869 : **11.2x**  |  1,906 : **7.4x**   |    967 : **3.8x** |
+| union, single field           | 382 : **1.0x** |  6,741 : **17.6x**  |  3,883 : **10.2x**  |  1,547 : **4.0x** |
+| intersection, single field    | 205 : **1.0x** |    543 : **2.6x**   |    621 : **3.0x**   |    382 : **1.9x** |
+| phrase, single field          | 174 : **1.0x** |  1,504 : **8.6x**   |  1,180 : **6.8x**   |    963 : **5.5x** |
+| intersection-union	        | 356 : **1.0x** |  1,788 : **5.2x**   |  2,190 : **6.1x**   |    983 : **2.8x** |
+| negated                       | 179 : **1.0x** |    351 : **2.0x**   |    346 : **1.9x**   |    216 : **1.2x** |
+| term	                        | 130 : **1.0x** | 20,980 : **161.4x** | 10,070 : **77.5x**  |  3,628 : **27.9x** |
+| two-phase critc	            | 129 : **1.0x** | 20,247 : **156.9x** | 17,789 : **137.9x** | 13,798 : **107.0x** |
+
+**Tail latency (P99)**
+
+| Query type, single field | SeekStorm<br>µs, factor |  Lucene<br>µs, factor | Tantivy<br>µs, factor | Infino<br>µs, factor |
+|---|---:|---:|---:|---:|
+| all, single field             | 1,822 : **1.0x** | 36,225 : **19.9x**  | 22,016 : **12.1x** |  9,988 : **5.5x** |
+| union, single field           | 4,875 : **1.0x** | 46,146 : **9.5x**   | 25,876 : **5.3x**  | 10,917 : **2.2x** |
+| intersection, single field    |   847 : **1.0x** |  3,243 : **3.8x**   |  3,533 : **4.2x**  |  1,754 : **2.1x** |
+| phrase, single field          |   542 : **1.0x** | 13,289 : **24.5x**  | 12,686 : **23.4x** |  8,852 : **16.3x** |
+| intersection-union	        |   814 : **1.0x** |  5,900 : **7.2x**   |  6,780 : **8.3x**  |  3,304 : **4.1x** |
+| negated                       |   312 : **1.0x** |    770 : **2.5x**   |    925 : **3.0x**  |    525 : **1.7x** |
+| term	                        |  130 : **1.0x**  | 20,980 : **161.4x** | 10,070 : **77.5x** |  3,628 : **27.9x** |
+| two-phase critc	            | 129 : **1.0x** | 20,247 : **156.9x** | 17,789 : **137.9x** | 13,798 : **107.0x** |
+
+</details>
+
+<details>
+<summary>Benchmark charts</summary>
+
+<img src="https://raw.githubusercontent.com/SeekStorm/SeekStorm/main/assets/search_benchmark_game.png" alt="Query latency in µs: SeekStorm vs. Lucene vs. Tantivy vs. Infino">
+<br>
+<br>
+<img src="https://raw.githubusercontent.com/SeekStorm/SeekStorm/main/assets/search_benchmark_game_p99.png" alt="Query tail latency (P99) in µs: SeekStorm vs. Lucene vs. Tantivy vs. Infino">
+<br>
+<br>
+<img src="https://raw.githubusercontent.com/SeekStorm/SeekStorm/main/assets/ranking.jpg" alt="Ranking">
+
+*the who: vanilla BM25 ranking vs. SeekStorm proximity ranking*
+
+</details>
+
+<details>
+<summary>Methodology and benchmark code</summary>
+
+**Methodology**
+Comparing different open-source search engine libraries (BM25 lexical search) using the open-source **search_benchmark_game** developed by [Tantivy](https://github.com/quickwit-oss/search-benchmark-game/) and [Jason Wolfe](https://github.com/jason-wolfe/search-index-benchmark-game).
+
+**Benefits**
++ using a proven open-source benchmark used by other search libraries for comparability
++ adapters written mostly by search library authors themselves for maximum authenticity and faithfulness
++ results can be replicated by everybody on their own infrastructure
++ detailed results per query, per query type and per result type to investigate optimization potential
+
+**Detailed benchmark results**
+[single-field](https://seekstorm.github.io/search-benchmark-game-singlefield/) · [multi-field](https://seekstorm.github.io/search-benchmark-game-multifield/) · [overview](https://seekstorm.github.io/search-benchmark-game/)
+
+**Benchmark code repository**
+https://github.com/SeekStorm/search-benchmark-game/
+
+See our **blog posts** for more detailed information: [SeekStorm is now Open Source](https://seekstorm.com/blog/sneak-peek-seekstorm-rust/), [SeekStorm gets Faceted search, Geo proximity search, Result sorting](https://seekstorm.com/blog/faceted_search-geo-proximity-search/), and [SeekStorm sharding performance unleashed - updated benchmarks](https://seekstorm.com/blog/seekstorm-sharding-performance-unleashed-updated-benchmarks/).
+
+</details>
+
+### Vector search (SIFT1M, GIST1M)
+
+<img src="https://raw.githubusercontent.com/SeekStorm/SeekStorm/main/assets/vector_search_benchmark.png" width="800" alt="Benchmark">
+<br>
+<br>
+
+#### [SIFT1M dataset](http://corpus-texmex.irisa.fr/) 1 million vectors, 128 dimensions, f32 precision, Euclidean
+- 8-bit Scalar Quantization, nprobe=16 -> recall@10=95%, average latency **188** microseconds
+- 8-bit Scalar Quantization, nprobe=33 -> recall@10=99%, average latency **302** microseconds
+
+<br>
+
+#### [GIST1M dataset](http://corpus-texmex.irisa.fr/) 1 million vectors, 960 dimensions, f32 precision, Euclidean
+- 8-bit Scalar Quantization, nprobe=38 -> recall@10=95%, average latency **3,198** microseconds
+- 8-bit Scalar Quantization, nprobe=80 -> recall@10=98%, average latency **5,73**7 microseconds
+
+
+[Benchmark code](#vector-search-sift1m-dataset)
+
+### Vector search vs. lexical search (Wikipedia)
+
+There are benchmarks of vector search engines, and benchmarks of lexical search engines.
+But seeing the latency of lexical search and vector search stacked up against each other might offer some unique insight.
+
+<img src="https://raw.githubusercontent.com/SeekStorm/SeekStorm/main/assets/vector_lexical_benchmark.png" width="800" alt="Benchmark">
+<br>
+<br>
+
+[English Wikipedia dataset](https://www.dropbox.com/s/wwnfnu441w1ec9p/wiki-articles.json.bz2) 5 million documents, 16 million vectors
+- Lexical: 2 fields, top10, BM25, average latency	**305** microseconds
+- Vector: 2 fields, nprobe=68 -> recall@10=95%, average latency **2,700** microseconds
+- Vector: 2 fields, nprobe=200 -> recall@10=99%, average latency **6,370** microseconds
+- Ingestion speed: 16 million vectors in **109** seconds
+
+Using [Model2Vec from MinishLab](https://github.com/MinishLab/model2vec-rs): PotionBase2M, chunks: 1000 byte
+
+We are using the **English Wikipedia** data (*5 million entries*) and queries (*300 intersection queries*) derived from the **AOL query dataset**, both from [Tantivy’s search-benchmark-game](https://github.com/quickwit-oss/search-benchmark-game/).
+
+### Embedded benchmark
+
+While the lexical benchmark mentioned above is used for our published benchmark results, we also have a benchmark embedded into this repository for development purposes.
+
+Lexical search benchmark of SeekStorm over 5 million Wikipedia articles, with 903 search queries
+- of different query types (AND, OR, PHRASE)
+- of different keyword numbers,
+- of different result types (Count, TopkCount, Topk),
+- measuring total result number, average latency, and percentile latencies.
+
+Start benchmark with `cargo bench --features gxhash`.
+- ⚠️ Before running the benchmark, copy the Wikipedia data manually from https://www.dropbox.com/s/wwnfnu441w1ec9p/wiki-articles.json.bz2 into the `benches/test_data` directory and decompress.
+- ⚠️ Make sure the console buffer of your IDE is large enough to display all benchmark output.
+
+This benchmark is loosely based on https://github.com/quickwit-oss/search-benchmark-game (benchmark data and methodology).
+- It is intended mainly for development regression tests when evaluating future search improvements.
+- It runs on any platform, whereas the original search-benchmark-game relies on unix-specific dependencies, commands and shell syntax.
+- By using per-query median latency (of 5 non-consecutive runs per query), it separates the latency attributable to the search algorithm/implementation from incidental execution noise that is outside your control.
+
+### Why latency matters
+
+1. **Tail latency.** Average latency isn't enough. Search infrastructure needs headroom for thousands of concurrent queries, complex queries and traffic spikes ([why tail latency costs you customers](https://seekstorm.com/blog/tail-latencies-and-percentiles/)).
+2. **Machines don't perceive like humans.** Real-time systems, high-frequency applications and AI agents issue requests at machine speed, often many in parallel.
+3. **Latency compounds.** When search is one step in a larger application or agent workflow, every millisecond adds up.
+4. **Cost.** Performant search serves many concurrent users with fewer servers, less energy and a lower carbon footprint.
+
+---
+
+## Components
+
+| Component | What it is | Links |
+|---|---|---|
+| **[seekstorm](https://crates.io/crates/seekstorm)** | In-process search library (lexical, vector, hybrid) | [![Crates.io](https://img.shields.io/crates/v/seekstorm.svg)](https://crates.io/crates/seekstorm) [![Downloads](https://img.shields.io/crates/d/seekstorm.svg?style=flat-square)](https://crates.io/crates/seekstorm) [![Docs](https://docs.rs/seekstorm/badge.svg)](https://docs.rs/seekstorm) |
+| **[seekstorm_mcp_server](seekstorm_mcp_server/README.md)** | Local MCP server over stdio for agentic search, <br>embeds the library | [![Crates.io](https://img.shields.io/crates/v/seekstorm_mcp_server.svg)](https://crates.io/crates/seekstorm_mcp_server) [![Downloads](https://img.shields.io/crates/d/seekstorm_mcp_server.svg?style=flat-square)](https://crates.io/crates/seekstorm_mcp_server) |
+| **[seekstorm_server](https://github.com/SeekStorm/SeekStorm/blob/main/seekstorm_server/README.md)** | Multi-tenancy search server with REST API and web UI, <br>embeds the library | [![Crates.io](https://img.shields.io/crates/v/seekstorm_server.svg)](https://crates.io/crates/seekstorm_server) [![Downloads](https://img.shields.io/crates/d/seekstorm_server.svg?style=flat-square)](https://crates.io/crates/seekstorm_server) [![Docker](https://img.shields.io/docker/pulls/wolfgarbe/seekstorm_server)](https://hub.docker.com/r/wolfgarbe/seekstorm_server) [![REST API docs](https://img.shields.io/badge/REST%20API-docs-blue?style=flat-square&logo=openapiinitiative&logoColor=white)](https://seekstorm.com/documentation/) |
+| **Client SDK** | A client for every stack: Same REST API underneath, idiomatic on top. |
+| &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;**[Rust](https://github.com/SeekStorm/SeekStorm/tree/main/seekstorm_client)** |  | [![Crates.io](https://img.shields.io/crates/v/seekstorm_client_rs.svg)](https://crates.io/crates/seekstorm_client_rs) [![Downloads](https://img.shields.io/crates/d/seekstorm_client_rs.svg?style=flat-square)](https://crates.io/crates/seekstorm_client_rs) [![Docs](https://docs.rs/seekstorm_client_rs/badge.svg)](https://docs.rs/seekstorm_client_rs) |
+| &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;**[Python](https://github.com/SeekStorm/seekstorm_client_pure_py)** |  | [![PyPI](https://img.shields.io/pypi/v/seekstorm-client-pure-py?label=PyPI)](https://pypi.org/project/seekstorm-client-pure-py/) |
+| &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;**[TypeScript](https://github.com/SeekStorm/seekstorm_client_ts)** |  | [![npm](https://img.shields.io/npm/v/seekstorm_client_ts?label=npm)](https://www.npmjs.com/package/seekstorm_client_ts) |
+| &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;**[C#](https://github.com/SeekStorm/seekstorm_client_cs)** |  | [![NuGet version](https://badge.fury.io/nu/SeekStorm.Client.svg)](https://badge.fury.io/nu/SeekStorm.Client) |
+| &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;**[Java](https://github.com/SeekStorm/seekstorm_client_java)** |  |  |
+| **[InstantSearch adapter](https://github.com/SeekStorm/seekstorm-instantsearch-adapter)** | Drop-in adapter to redirect an existing Algolia InstantSearch.js frontend to a SeekStorm backend, no UI rewrite required. <br>Or build a fresh UI with the InstantSearch widget library and SeekStorm's REST API as backend. MIT licensed. | [![npm](https://img.shields.io/npm/v/seekstorm-instantsearch-adapter?label=npm)](https://www.npmjs.com/package/seekstorm-instantsearch-adapter) |
+
+---
+
+## Demos
+
+### Online demo: DeepHN, Hacker News search
+
+Full-text search over 30M Hacker News posts AND linked web pages: [DeepHN.org](https://deephn.org/) ([about DeepHN](https://seekstorm.com/about-deephn))
+
+<img src="https://raw.githubusercontent.com/SeekStorm/SeekStorm/main/assets/deephn_demo.png" width="800" alt="DeepHN demo">
+
+The DeepHN demo is still based on the SeekStorm C# codebase.
+We are currently porting all required missing features. See the [roadmap](#roadmap).
+
+### Run it yourself
+
+<details>
+<summary><b>Build a Wikipedia search engine with the SeekStorm server</b> (5 steps)</summary>
+
+A quick step-by-step tutorial on how to build a Wikipedia search engine from a Wikipedia corpus using the SeekStorm server in 5 easy steps.
+
+<img src="https://raw.githubusercontent.com/SeekStorm/SeekStorm/main/assets/wikipedia_demo.png" width="800">
+
+**Download SeekStorm**
+
+[Download SeekStorm from the GitHub repository](https://github.com/SeekStorm/SeekStorm/archive/refs/heads/main.zip)
+Unzip in a directory of your choice, open in Visual Studio code.
+
+or alternatively
+
+```text
+git clone https://github.com/SeekStorm/SeekStorm.git
+```
+
+**Build SeekStorm**
+
+Install Rust (if not yet present): https://www.rust-lang.org/tools/install
+
+In the terminal of Visual Studio Code type:
+```text
+cargo build --release
+```
+
+**Test Coverage**
+
+- Check the test coverage of the SeekStorm library with:
+  - `cargo install cargo-llvm-cov`
+  - `cargo llvm-cov -p seekstorm`
+
+**Get Wikipedia corpus**
+
+Preprocessed English Wikipedia corpus (5,032,105 documents, 8,28 GB decompressed).
+Although wiki-articles.json has a .JSON extension, it is not a valid JSON file.
+It is a text file, where every line contains a JSON object with url, title and body attributes.
+The format is called [ndjson](https://github.com/ndjson/ndjson-spec) ("Newline delimited JSON").
+
+[Download Wikipedia corpus](https://www.dropbox.com/s/wwnfnu441w1ec9p/wiki-articles.json.bz2?dl=0)
+
+Decompresss Wikipedia corpus.
+
+https://gnuwin32.sourceforge.net/packages/bzip2.htm
+```text
+bunzip2 wiki-articles.json.bz2
+```
+
+Move the decompressed wiki-articles.json to the release directory
+
+**Start SeekStorm server**
+```text
+cd target/release
+```
+```text
+./seekstorm_server local_ip="0.0.0.0" local_port=80
+```
+
+**Indexing**
+
+Type 'ingest' into the command line of the running SeekStorm server:
+```text
+ingest
+```
+
+This creates the demo index and indexes the local wikipedia file.
+
+<img src="https://raw.githubusercontent.com/SeekStorm/SeekStorm/main/assets/server_info.png" width="800" alt="server info">
+<br>
+
+**Start searching within the embedded WebUI**
+
+Open embedded Web UI in browser: [http://127.0.0.1](http://127.0.0.1)
+
+Enter a query into the search box
+
+**Testing the REST API endpoints**
+
+Open seekstorm_server/src/test_api.rest in VSC together with the VSC extension "Rest client" to execute API calls and inspect responses
+
+[interactive API endpoint examples](https://github.com/SeekStorm/SeekStorm/blob/main/seekstorm_server/src/test_api.rest)
+
+Set the 'individual API key' in test_api.rest to the api key displayed in the server console when you typed 'index' above.
+
+**Remove demo index**
+
+Type 'delete' into the command line of the running SeekStorm server:
+```text
+delete
+```
+
+**Shutdown server**
+
+Type 'quit' into the commandline of the running SeekStorm server.
+```text
+quit
+```
+
+**Customizing**
+
+Do you want to use something similar for your own project?
+Have a look at the [ingest](/seekstorm_server/README.md#console-commands) and [web UI](/seekstorm_server/README.md#open-embedded-web-ui-in-browser) documentation.
+
+</details>
+
+<details>
+<summary><b>Build a PDF search engine with the SeekStorm server</b></summary>
+
+A quick step-by-step tutorial on how to build a PDF search engine from a directory that contains PDF files using the SeekStorm server.
+Make all your scientific papers, ebooks, resumes, reports, contracts, documentation, manuals, letters, bank statements, invoices, delivery notes searchable - at home or in your organisation.
+
+<img src="https://raw.githubusercontent.com/SeekStorm/SeekStorm/main/assets/pdf_search.png" width="800">
+
+**Build SeekStorm**
+
+Install Rust (if not yet present): https://www.rust-lang.org/tools/install
+
+In the terminal of Visual Studio Code type:
+```text
+cargo build --release
+```
+
+**Download PDFium**
+
+Download and copy the Pdfium library into the same folder as the seekstorm_server.exe: https://github.com/bblanchon/pdfium-binaries
+
+**Start SeekStorm server**
+```text
+cd target/release
+```
+```text
+./seekstorm_server local_ip="0.0.0.0" local_port=80
+```
+
+**Indexing**
+
+Choose a directory that contains PDF files you want to index and search, e.g. your documents or download directory.
+
+Type 'ingest' into the command line of the running SeekStorm server:
+```text
+ingest C:\Users\JohnDoe\Downloads
+```
+
+This creates the pdf_index and indexes all PDF files from the specified directory, including subdirectories.
+
+**Start searching within the embedded WebUI**
+
+Open embedded Web UI in browser: [http://127.0.0.1](http://127.0.0.1)
+
+Enter a query into the search box
+
+**Remove demo index**
+
+Type 'delete' into the command line of the running SeekStorm server:
+```text
+delete
+```
+
+**Shutdown server**
+
+Type 'quit' into the commandline of the running SeekStorm server.
+```text
+quit
+```
+
+</details>
+
 ---
 
 ## Why Rust
@@ -341,16 +772,10 @@ We have (partially) ported the SeekStorm codebase from C# to Rust
 + Less memory consumption (no ramping up until the next garbage collection)
 + No framework dependencies (CLR or JVM virtual machines)
 + Ahead-of-time instead of just-in-time compilation
-+ Memory safe language https://www.whitehouse.gov/oncd/briefing-room/2024/02/26/press-release-technical-report/ 
++ Memory safe language
 
 Rust is great for performance-critical applications 🚀 that deal with big data and/or many concurrent users. 
 Fast algorithms will shine even more with a performance-conscious programming language 🙂
-
----
-
-## Architecture
-
-see [ARCHITECTURE.md](https://github.com/SeekStorm/SeekStorm/blob/main/ARCHITECTURE.md) 
 
 ---
 
@@ -380,7 +805,7 @@ SeekStorm\target\doc\seekstorm_server\index.html
 
 - **`zh` (default)**: Enables TokenizerType.UnicodeAlphanumericZH that implements Chinese word segmentation to segment continuous Chinese text into tokens for indexing and search.
 - **`pdf` (default)**: Enables PDF ingestion via `pdfium` crate.
-- **`vb`**: vb (verbose) adds additional properties to the `Result` struct:
+- **`vb` (default)**: vb (verbose) adds additional properties to the `Result` struct:
   - field_id
   - chunk_id
   - level_id
@@ -390,17 +815,22 @@ SeekStorm\target\doc\seekstorm_server\index.html
   - vector_score
   - lexical_score
   - source: ResultSource (Lexical/Vector/Hybrid)
+- **`gxhash`**: high-performance hashing via `gxhash`, both for `x86_64` and `aarch64`. Otherwise fallback to `ahash`.
 
 You can disable the SeekStorm default features by using default-features = false in the cargo.toml of your application.  
 This can be useful to reduce the size of your application or if there are dependency version conflicts.
-```cargo
-[dependencies]
-seekstorm = { version = "0.12.19", default-features = false }
+```text
+cargo add seekstorm --no-default-features
 ```
+
+---
 
 ## Usage of the library
 
 ### Lexical search
+
+<details>
+<summary>Show code</summary>
 
 Add required crates to your project
 ```text
@@ -423,10 +853,10 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
 
 create schema (from JSON)
 ```rust
-use seekstorm::index::SchemaField;
+use seekstorm::prelude::*;
 
 let schema_json = r#"
-[{"field":"title","field_type":"Text","store":false,"index_lexical":false,"dictionary_source":true,"completion_source":true},
+[{"field":"title","field_type":"Text","store":true,"index_lexical":true,"dictionary_source":true,"completion_source":true},
 {"field":"body","field_type":"Text","store":true,"index_lexical":true},
 {"field":"url","field_type":"Text","store":false,"index_lexical":false}]"#;
 let schema:Vec<SchemaField>=serde_json::from_str(schema_json).unwrap();
@@ -437,9 +867,9 @@ create schema (from SchemaField)
 use seekstorm::index::{SchemaField,FieldType};
 
 let schema= vec![
-    SchemaField::new("title".to_owned(), false, false,false, FieldType::Text, false,false, 1.0,true,true),
-    SchemaField::new("body".to_owned(),true,true,false,FieldType::Text,false,true,1.0,false,false),
-    SchemaField::new("url".to_owned(), false, false,false, FieldType::Text,false,false,1.0,false,false),
+    SchemaField::new("title").completion_source(true).dictionary_source(true),
+    SchemaField::new("body"),
+    SchemaField::new("url"),
 ];
 ```
 
@@ -448,37 +878,26 @@ create index
 # tokio_test::block_on(async {
 
 use std::path::Path;
-use seekstorm::index::{IndexMetaObject, Clustering, LexicalSimilarity,TokenizerType,StopwordType,FrequentwordType,AccessType,StemmerType,NgramSet,SchemaField,FieldType,SpellingCorrection,QueryCompletion,DocumentCompression,create_index};
-use seekstorm::vector::Inference;
-use seekstorm::vector_similarity::VectorSimilarity;
+use seekstorm::prelude::*;
 
 let index_path=Path::new("C:/index/");
 
 let schema= vec![
-    SchemaField::new("title".to_owned(), false, false,false, FieldType::Text, false,false, 1.0,true,true),
-    SchemaField::new("body".to_owned(),true,true,false,FieldType::Text,false,true,1.0,false,false),
-    SchemaField::new("url".to_owned(), false, false, false,FieldType::Text,false,false,1.0,false,false),
+    SchemaField::new("title").completion_source(true).dictionary_source(true),
+    SchemaField::new("body"),
+    SchemaField::new("url"),
 ];
 
-let meta = IndexMetaObject {
-    id: 0,
+let index_config = IndexConfig {
     name: "test_index".into(),
     lexical_similarity: LexicalSimilarity::Bm25f,
     tokenizer: TokenizerType::UnicodeAlphanumeric,
-    stemmer: StemmerType::None,
-    stop_words: StopwordType::None,
-    frequent_words: FrequentwordType::English,
-    ngram_indexing: NgramSet::NgramFF as u8,
-    document_compression: DocumentCompression::Snappy,
-    access_type: AccessType::Mmap,
     spelling_correction: Some(SpellingCorrection { max_dictionary_edit_distance: 1, term_length_threshold: Some([2,8].into()),count_threshold: 20,max_dictionary_entries:500_000 }),
     query_completion: Some(QueryCompletion{max_completion_entries:10_000_000}),
-    clustering: Clustering::None,
-    inference: Inference::None,
+    ..Default::default()
 };
 
-let segment_number_bits1=11;
-let index_arc=create_index(index_path,meta,&schema,&Vec::new(),segment_number_bits1,false,None).await.unwrap();
+let index_arc=create_index(index_path,index_config,&schema,&[]).await.unwrap();
 
 # });
 ```
@@ -501,7 +920,7 @@ index documents (from JSON)
 # tokio_test::block_on(async {
 
 use std::path::Path;
-use seekstorm::index::{open_index, IndexDocuments};
+use seekstorm::prelude::*;
 
 let index_path=Path::new("C:/index/");
 let mut index_arc=open_index(index_path).await.unwrap(); 
@@ -521,7 +940,7 @@ index document (from Document)
 ```rust ,no_run
 # tokio_test::block_on(async {
 
-use seekstorm::index::{FileType, Document, IndexDocument, open_index};
+use seekstorm::prelude::*;
 use std::path::Path;
 use serde_json::Value;
 
@@ -543,8 +962,7 @@ commit documents
 ```rust ,no_run
 # tokio_test::block_on(async {
 
-use seekstorm::commit::Commit;
-use seekstorm::index::open_index;
+use seekstorm::prelude::*;
 use std::path::Path;
 
 let index_path=Path::new("C:/index/");
@@ -559,55 +977,41 @@ search index
 ```rust ,no_run
 # tokio_test::block_on(async {
 
-use seekstorm::search::{Search, SearchMode, QueryType, ResultType, QueryRewriting};
-use seekstorm::index::open_index;
+use seekstorm::prelude::*;
 use std::path::Path;
 
 let index_path=Path::new("C:/index/");
 let mut index_arc=open_index(index_path).await.unwrap(); 
 
-let query="test".to_string();
-let query_vector=None;
-let search_mode=SearchMode::Lexical;
-let enable_empty_query=false;
-let offset=0;
-let length=10;
-let query_type=QueryType::Intersection; 
-let result_type=ResultType::TopkCount;
-let include_uncommitted=false;
-let field_filter=Vec::new();
-let query_facets=Vec::new();
-let facet_filter=Vec::new();
-let result_sort=Vec::new();
-let query_rewriting= QueryRewriting::SearchRewrite { distance: 1, term_length_threshold: Some([2,8].into()), correct:Some(2),complete: Some(3), length: Some(5) };
-let result_object = index_arc.search(query, query_vector, query_type, search_mode, enable_empty_query, offset, length, result_type,include_uncommitted,field_filter,query_facets,facet_filter,result_sort,query_rewriting).await;
+let highlights: Vec<Highlight> = vec![Highlight {
+    field: "body".to_string(),
+    name: String::new(),
+    fragment_number: 2,
+    fragment_size: 160,
+    highlight_markup: true,
+    ..Default::default()
+}];
+
+let result_object = index_arc.search(
+    SearchRequest {
+        query_string: "test",
+        query_type_default: QueryType::Intersection,
+        query_rewriting: QueryRewriting::SearchRewrite { distance: 1, term_length_threshold: Some([2,8].into()), correct:Some(2),complete: Some(3), length: Some(5) },
+        search_mode: SearchMode::Lexical,
+        offset: 0,
+        length: 10,
+        result_type: ResultType::TopkCount,
+        return_documents: Some(DocumentOption { highlights, ..Default::default()}),
+        ..Default::default()
+    }
+).await;
 
 // ### display results
 
-use seekstorm::highlighter::{Highlight, highlighter};
-use std::collections::HashSet;
-
-let highlights:Vec<Highlight>= vec![
-    Highlight {
-        field: "body".to_string(),
-        name:String::new(),
-        fragment_number: 2,
-        fragment_size: 160,
-        highlight_markup: true,
-        ..Default::default()
-    },
-];    
-
-let highlighter=Some(highlighter(&index_arc,highlights, result_object.query_terms).await);
-let return_fields_filter= HashSet::new();
-let distance_fields=Vec::new();
-let mut index=index_arc.write().await;
-for result in result_object.results.iter() {
-  let doc=index.get_document(result.doc_id,false,&highlighter,&return_fields_filter,&distance_fields).await.unwrap();
-  println!("result {} rank {} body field {:?}" , result.doc_id,result.score, doc.get("body"));
+for doc in result_object.documents.iter() {
+    println!("document {:?}", doc);
 }
-
-println!("result counts {} {} {}",result_object.results.len(), result_object.result_count, result_object.result_count_total);
+println!( "result counts {} {}", result_object.count, result_object.count_total);
 
 // ### display suggestions
 
@@ -622,8 +1026,8 @@ for suggesion in result_object.suggestions.iter() {
 
 *Query operators and query type*
 
-Boolean queries are specified in the search method either via the query_type parameter or via operator chars within the query parameter.  
-The interpretation of operator chars within the query string (set `query_type=QueryType::Union`) allows to specify advanced search operations via a simple search box.
+Boolean queries are specified in the search method either via the query_type_default parameter or via operator chars within the query parameter.
+The interpretation of operator chars within the query string (set `query_type_default=QueryType::Union`) allows to specify advanced search operations via a simple search box.
 
 Intersection, AND `+`
 ```rust ,no_run
@@ -677,29 +1081,20 @@ multi-threaded search
 ```rust ,no_run
 # tokio_test::block_on(async {
 
-use seekstorm::search::{QueryType, SearchMode, ResultType, QueryRewriting, Search};
+use seekstorm::prelude::*;
 use std::sync::Arc;
 use tokio::sync::Semaphore;
-use seekstorm::index::open_index;
 use std::path::Path;
 
 let index_path=Path::new("C:/index/");
 let mut index_arc=open_index(index_path).await.unwrap(); 
 
 let query_vec=vec!["house".to_string(),"car".to_string(),"bird".to_string(),"sky".to_string()];
-let query_vector=None;
 let offset=0;
 let length=10;
 let search_mode=SearchMode::Lexical;
-let enable_empty_query=false;
 let query_type=QueryType::Union; 
 let result_type=ResultType::TopkCount;
-
-let include_uncommitted=false;
-let field_filter=Vec::new();
-let query_facets=Vec::new();
-let facet_filter=Vec::new();
-let result_sort=Vec::new();
 
 let thread_number = 4;
 let permits = Arc::new(Semaphore::new(thread_number));
@@ -707,41 +1102,33 @@ for query in query_vec {
     let permit_thread = permits.clone().acquire_owned().await.unwrap();
 
     let query_clone = query.clone();
-    let query_vector_clone=query_vector.clone();
     let index_arc_clone = index_arc.clone();
     let search_mode_clone=search_mode.clone();
-    let enable_empty_query_clone=enable_empty_query.clone();
     let offset_clone = offset;
     let length_clone = length;
     let query_type_clone = query_type.clone();
     let result_type_clone = result_type.clone();
-    let include_uncommitted_clone=include_uncommitted;
-    let field_filter_clone=field_filter.clone();
-    let query_facets_clone=query_facets.clone();
-    let facet_filter_clone=facet_filter.clone();
-    let result_sort_clone=result_sort.clone();
 
     tokio::spawn(async move {
-        let rlo = index_arc_clone
+        let result_object = index_arc_clone
             .search(
-                query_clone,
-                query_vector_clone,
-                query_type_clone,
-                search_mode_clone,
-                enable_empty_query_clone,
-                offset_clone,
-                length_clone,
-                result_type_clone,
-                include_uncommitted_clone,
-                field_filter_clone,
-                query_facets_clone,
-                facet_filter_clone,
-                result_sort_clone,
-                QueryRewriting::SearchOnly
+                SearchRequest {
+                    query_string: &query_clone,
+                    query_type_default: query_type_clone,
+                    search_mode: search_mode_clone,
+                    offset: offset_clone,
+                    length: length_clone,
+                    result_type: result_type_clone,
+                    return_documents: Some(Default::default()),
+                    ..Default::default()
+                }
             )
             .await;
 
-        println!("result count {}", rlo.result_count);
+        for doc in result_object.documents.iter() {
+            println!("document {:?}", doc);
+        }
+        println!( "result counts {} {}", result_object.count, result_object.count_total);
         
         drop(permit_thread);
     });
@@ -755,38 +1142,28 @@ First, you need to create an index with a schema matching the JSON file fields t
 # tokio_test::block_on(async {
 
 use std::path::Path;
-use seekstorm::index::{IndexMetaObject,Clustering,LexicalSimilarity,TokenizerType,StopwordType,FrequentwordType,AccessType,StemmerType,NgramSet,SchemaField,FieldType,SpellingCorrection,QueryCompletion,DocumentCompression,create_index};
+use seekstorm::index::{IndexConfig,Clustering,LexicalSimilarity,TokenizerType,StopwordType,FrequentwordType,AccessType,StemmerType,NgramSet,SchemaField,FieldType,SpellingCorrection,QueryCompletion,DocumentCompression,create_index};
 use seekstorm::vector::Inference;
 use seekstorm::vector_similarity::VectorSimilarity;
 
 let index_path=Path::new("C:/index/");
 
 let schema= vec![
-    // field, stored, indexed, field_type, facet, longest, boost
-    SchemaField::new("title".to_owned(), true, true, false,FieldType::Text, false,false, 10.0,false,false),
-    SchemaField::new("body".to_owned(),true,true,false,FieldType::Text,false,true,1.0,false,false),
-    SchemaField::new("url".to_owned(), true, false,false, FieldType::Text,false,false,1.0,false,false),
+    SchemaField::new("title").completion_source(true).dictionary_source(true),
+    SchemaField::new("body"),
+    SchemaField::new("url"),
 ];
 
-let meta = IndexMetaObject {
-    id: 0,
+let index_config = IndexConfig {
     name: "wikipedia_index".into(),
     lexical_similarity: LexicalSimilarity::Bm25f,
     tokenizer: TokenizerType::UnicodeAlphanumeric,
-    stemmer: StemmerType::None,
-    stop_words: StopwordType::None,
-    frequent_words: FrequentwordType::English,
-    ngram_indexing: NgramSet::NgramFF as u8,
-    document_compression: DocumentCompression::Snappy,
-    access_type: AccessType::Mmap,
     spelling_correction: Some(SpellingCorrection { max_dictionary_edit_distance: 1, term_length_threshold: Some([2,8].into()),count_threshold: 20,max_dictionary_entries:500_000 }),
     query_completion: Some(QueryCompletion{max_completion_entries:10_000_000}),
-    clustering: Clustering::None,
-    inference: Inference::None,
+    ..Default::default()
 };
 
-let segment_number_bits1=11;
-let index_arc=create_index(index_path,meta,&schema,&Vec::new(),segment_number_bits1,false,None).await.unwrap();
+let index_arc=create_index(index_path,index_config,&schema,&[]).await.unwrap();
 
 # });
 ```
@@ -819,39 +1196,29 @@ First, you need to create an index with the following PDF specific schema (index
 # tokio_test::block_on(async {
 
 use std::path::Path;
-use seekstorm::index::{IndexMetaObject,Clustering,LexicalSimilarity,TokenizerType,StopwordType,FrequentwordType,AccessType,StemmerType,NgramSet,SchemaField,FieldType,SpellingCorrection,QueryCompletion,DocumentCompression,create_index};
+use seekstorm::index::{IndexConfig,Clustering,LexicalSimilarity,TokenizerType,StopwordType,FrequentwordType,AccessType,StemmerType,NgramSet,SchemaField,FieldType,SpellingCorrection,QueryCompletion,DocumentCompression,create_index};
 use seekstorm::vector::Inference;
 use seekstorm::vector_similarity::VectorSimilarity;
 
 let index_path=Path::new("C:/index/");
 
 let schema= vec![
-    // field, stored, indexed, field_type, facet, longest, boost
-    SchemaField::new("title".to_owned(), true, true,false, FieldType::Text, false,false, 10.0,false,false),
-    SchemaField::new("body".to_owned(),true,true,false,FieldType::Text,false,true,1.0,false,false),
-    SchemaField::new("url".to_owned(), true, false,false, FieldType::Text,false,false,1.0,false,false),
-    SchemaField::new("date".to_owned(), true, false,false, FieldType::Timestamp,true,false,1.0,false,false),
+    SchemaField::new("title").boost(10.0).completion_source(true).dictionary_source(true),
+    SchemaField::new("body"),
+    SchemaField::new("url"),
+    SchemaField::new("date").field_type(FieldType::Timestamp).store(true),
 ];
 
-let meta = IndexMetaObject {
-    id: 0,
+let index_config = IndexConfig {
     name: "pdf_index".into(),
     lexical_similarity: LexicalSimilarity::Bm25fProximity,
     tokenizer: TokenizerType::UnicodeAlphanumeric,
-    stemmer: StemmerType::None,
-    stop_words: StopwordType::None,
-    frequent_words: FrequentwordType::English,
-    ngram_indexing: NgramSet::NgramFF as u8,
-    document_compression: DocumentCompression::Snappy,
-    access_type: AccessType::Mmap,
     spelling_correction: Some(SpellingCorrection { max_dictionary_edit_distance: 1, term_length_threshold: Some([2,8].into()),count_threshold: 20,max_dictionary_entries:500_000 }),
     query_completion: Some(QueryCompletion{max_completion_entries:10_000_000}),
-    clustering: Clustering::None,
-    inference: Inference::None,
+    ..Default::default()
 };
 
-let segment_number_bits1=11;
-let index_arc=create_index(index_path,meta,&schema,&Vec::new(),segment_number_bits1,false,None).await.unwrap();
+let index_arc=create_index(index_path,index_config,&schema,&[]).await.unwrap();
 
 # });
 ```
@@ -897,14 +1264,14 @@ index PDF file bytes
 use seekstorm::index::open_index;
 use std::path::Path;
 use std::fs;
-use chrono::Utc;
+use jiff::Timestamp;
 use seekstorm::ingest::IndexPdfBytes;
 
 let index_path=Path::new("C:/index/");
 let mut index_arc=open_index(index_path).await.unwrap();
 
 //solely used as meta data if it can't be extracted from document bytes
-let file_date=Utc::now().timestamp();
+let file_date = Timestamp::now().as_second();
 let file_path=Path::new("C:/test.pdf");
 
 let document = fs::read(file_path).unwrap();
@@ -1028,14 +1395,18 @@ println!("version {}",version);
 ```
 <br/>
 
----
+</details>
+
 ### Faceted search - Quick start
+
+<details>
+<summary>Show code</summary>
 
 Facets are defined in 3 different places:
 1. The facet fields are defined in the schema at create_index.
 2. The facet field values are set in index_document at index time.
 3. The query_facets/facet_filter parameters are specified at query time.  
-   Facets are then returned in the search result object.
+   Facets are then returned in [`SearchResult`].
 
 A minimal working example of faceted indexing & search requires just 60 lines of code. But to puzzle it all together from the documentation alone might be tedious. This is why we provide a quick start example here:
 
@@ -1063,40 +1434,27 @@ create index
 
 use std::path::Path;
 use std::sync::{Arc, RwLock};
-use seekstorm::index::{IndexMetaObject, Clustering,LexicalSimilarity,TokenizerType,StopwordType,FrequentwordType,AccessType,StemmerType,NgramSet,DocumentCompression,create_index};
+use seekstorm::index::{IndexConfig,SchemaField,FieldType, Clustering,LexicalSimilarity,TokenizerType,StopwordType,FrequentwordType,AccessType,StemmerType,NgramSet,DocumentCompression,create_index};
 use seekstorm::vector::Inference;
 use seekstorm::vector_similarity::VectorSimilarity;
 
 let index_path=Path::new("C:/index/");//x
 
-let schema_json = r#"
-[{"field":"title","field_type":"Text","store":false,"index_lexical":false},
-{"field":"body","field_type":"Text","store":true,"index_lexical":true},
-{"field":"url","field_type":"Text","store":true,"index_lexical":false},
-{"field":"town","field_type":"String16","store":false,"index_lexical":false,"facet":true}]"#;
-let schema=serde_json::from_str(schema_json).unwrap();
+let schema= vec![
+    SchemaField::new("title"),
+    SchemaField::new("body"),
+    SchemaField::new("url"),
+    SchemaField::new("town").field_type(FieldType::String16).facet(true),
+];
 
-let meta = IndexMetaObject {
-    id: 0,
+let index_config = IndexConfig {
     name: "test_index".into(),
     lexical_similarity: LexicalSimilarity::Bm25f,
     tokenizer: TokenizerType::AsciiAlphabetic,
-    stemmer: StemmerType::None,
-    stop_words: StopwordType::None,
-    frequent_words: FrequentwordType::English,
-    ngram_indexing: NgramSet::NgramFF as u8,
-    document_compression: DocumentCompression::Snappy,
-    access_type: AccessType::Mmap,
-    spelling_correction: None,
-    query_completion: None,
-    clustering: Clustering::None,
-    inference: Inference::None,
+    ..Default::default()
 };
 
-let synonyms=Vec::new();
-
-let segment_number_bits1=11;
-let index_arc=create_index(index_path,meta,&schema,&synonyms,segment_number_bits1,false,None).await.unwrap();
+let index_arc=create_index(index_path,index_config,&schema,&[]).await.unwrap();
 
 # });
 ```
@@ -1132,52 +1490,42 @@ search index
 # tokio_test::block_on(async {
 
 use std::path::Path;
-use seekstorm::index::{IndexDocuments,open_index};
-use seekstorm::search::{Search,SearchMode,QueryType,ResultType,QueryFacet,QueryRewriting};
-use seekstorm::highlighter::{Highlight,highlighter};
+use seekstorm::prelude::*;
 use std::collections::HashSet;
 
 let index_path=Path::new("C:/index/");
 let index_arc=open_index(index_path).await.unwrap();
-let query="test".to_string();
-let query_vector=None;
-let search_mode=SearchMode::Lexical;
-let enable_empty_query=false;
-let offset=0;
-let length=10;
-let query_type=QueryType::Intersection; 
-let result_type=ResultType::TopkCount;
-let include_uncommitted=false;
-let field_filter=Vec::new();
-let query_facets = vec![QueryFacet::String16 {field: "age".to_string(),prefix: "".to_string(),length:u16::MAX}];
-let facet_filter=Vec::new();
-//let facet_filter = vec![FacetFilter::String { field: "town".to_string(),filter: vec!["Berlin".to_string()],}];
-let result_sort=Vec::new();
 
-let result_object = index_arc.search(query, query_vector, query_type, search_mode, enable_empty_query, offset, length, result_type,include_uncommitted,field_filter,query_facets,facet_filter,result_sort,QueryRewriting::SearchOnly).await;
+let highlights: Vec<Highlight> = vec![Highlight {
+    field: "body".to_string(),
+    name: String::new(),
+    fragment_number: 2,
+    fragment_size: 160,
+    highlight_markup: true,
+    ..Default::default()
+}];
+
+let result_object = index_arc.search(
+    SearchRequest {
+        query_string: "test",
+        query_type_default: QueryType::Intersection,
+        search_mode: SearchMode::Lexical,
+        offset: 0,
+        length: 10,
+        result_type: ResultType::TopkCount,
+        query_facets: vec![QueryFacet::String16 {field: "age".to_string(),prefix: "".to_string(),length:u16::MAX}],
+        facet_filter: vec![FacetFilter::String16 { field: "town".to_string(),filter: vec!["Berlin".to_string()],}],
+        return_documents: Some(DocumentOption { highlights, ..Default::default()}),
+        ..Default::default()
+    }
+).await;
 
 // ### display results
 
-let highlights:Vec<Highlight>= vec![
-        Highlight {
-            field: "body".to_owned(),
-            name:String::new(),
-            fragment_number: 2,
-            fragment_size: 160,
-            highlight_markup: true,
-            ..Default::default()
-        },
-    ];    
-
-let highlighter=Some(highlighter(&index_arc,highlights, result_object.query_terms).await);
-let return_fields_filter= HashSet::new();
-let distance_fields=Vec::new();
-let index=index_arc.write().await;
-for result in result_object.results.iter() {
-  let doc=index.get_document(result.doc_id,false,&highlighter,&return_fields_filter,&distance_fields).await.unwrap();
-  println!("result {} rank {} body field {:?}" , result.doc_id,result.score, doc.get("body"));
+for doc in result_object.documents.iter() {
+    println!("document {:?}", doc);
 }
-println!("result counts {} {} {}",result_object.results.len(), result_object.result_count, result_object.result_count_total);
+println!( "result counts {} {}", result_object.count, result_object.count_total);
 
 // ### display facets
 
@@ -1186,7 +1534,12 @@ println!("{}", serde_json::to_string_pretty(&result_object.facets).unwrap());
 # });
 ```
 
+</details>
+
 ### Vector search: internal inference
+
+<details>
+<summary>Show code</summary>
 
 create index
 ```rust ,no_run
@@ -1194,9 +1547,7 @@ create index
 
     use std::path::Path;
     use std::sync::{Arc, RwLock};
-    use seekstorm::index::{IndexMetaObject, Clustering,LexicalSimilarity,TokenizerType,StopwordType,FrequentwordType,AccessType,StemmerType,NgramSet,DocumentCompression,create_index};
-    use seekstorm::vector::{Embedding, Inference, Model, Precision, Quantization};
-    use seekstorm::vector_similarity::VectorSimilarity;
+    use seekstorm::prelude::*;
 
     let index_path=Path::new("tests/index_test/");
 
@@ -1206,28 +1557,17 @@ create index
     {"field":"url","field_type":"Text","store":false,"index_lexical":false,"index_vector":false}]"#;
     let schema=serde_json::from_str(schema_json).unwrap();
 
-    let meta = IndexMetaObject {
-        id: 0,
+    let index_config = IndexConfig {
         name: "test_index".into(),
-        lexical_similarity: LexicalSimilarity::Bm25f,
-        tokenizer: TokenizerType::UnicodeAlphanumeric,
-        stemmer: StemmerType::None,
-        stop_words: StopwordType::None ,
-        frequent_words: FrequentwordType::English,
-        ngram_indexing: NgramSet::SingleTerm as u8 ,
-        document_compression: DocumentCompression::Snappy,
-        access_type: AccessType::Mmap,
-        spelling_correction: None,
-        query_completion: None,
         clustering: Clustering::None,
         inference: Inference::Model2Vec { model: Model::PotionBase2M, chunk_size: 1000, quantization: Quantization::ScalarQuantizationI8 },
+        ..Default::default()
     };
     
-    let segment_number_bits1=11;
-    let index_arc=create_index(index_path,meta,&schema,&Vec::new(),segment_number_bits1,false,None).await.unwrap();
+    let index_arc=create_index(index_path,index_config,&schema,&[]).await.unwrap();
     let index=index_arc.read().await;
 
-    let result=index.meta.id;
+    let result=index.index_config.id;
     assert_eq!(result, 0);
 # });
 ```
@@ -1237,8 +1577,7 @@ index documents/vectors
 # tokio_test::block_on(async {
 
     use std::path::Path;
-    use seekstorm::index::{IndexDocuments,open_index};
-    use seekstorm::commit::Commit;
+    use seekstorm::prelude::*;
 
     // open index
     let index_path=Path::new("tests/index_test/");
@@ -1265,11 +1604,7 @@ query documents/vectors
 # tokio_test::block_on(async {
 
     use std::path::Path;
-    use seekstorm::index::{IndexDocuments,open_index};
-    use seekstorm::search::{Search,SearchMode,QueryType,ResultType,QueryFacet,QueryRewriting};
-    use seekstorm::vector_similarity::{AnnMode, VectorSimilarity};
-    use seekstorm::commit::Commit;
-    use seekstorm::highlighter::{Highlight,highlighter};
+    use seekstorm::prelude::*;
     use std::collections::HashSet;
 
    // open index
@@ -1279,38 +1614,38 @@ query documents/vectors
     let result=index_arc.read().await.indexed_doc_count().await;
     assert_eq!(result, 3);
 
-    let query="rosy panther".into();
     let result_object = index_arc
         .search(
-            query,
-            None,
-            QueryType::Union,
-            SearchMode::Vector { similarity_threshold: Some(0.7), ann_mode: AnnMode::All },
-            false,
-            0,
-            10,
-            ResultType::TopkCount,
-            false,
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            QueryRewriting::SearchOnly,
+            SearchRequest {
+                query_string: "rosy panther",
+                query_vector: None,
+                query_type_default: QueryType::Union,
+                search_mode: SearchMode::Vector { similarity_threshold: Some(0.7), ann_mode: AnnMode::All },
+                offset: 0,
+                length: 10,
+                result_type: ResultType::TopkCount,
+                ..Default::default()
+            }
         )
         .await;
 
     let result=result_object.results.len();
     assert_eq!(result, 1);
 
-    let result=result_object.result_count;
+    let result=result_object.count;
     assert_eq!(result, 1);
 
-    let result=result_object.result_count_total;
+    let result=result_object.count_total;
     assert_eq!(result, 1);
 # });
 ```
 
+</details>
+
 ### Vector search: external inference
+
+<details>
+<summary>Show code</summary>
 
 create index
 ```rust ,no_run
@@ -1318,9 +1653,7 @@ create index
 
     use std::path::Path;
     use std::sync::{Arc, RwLock};
-    use seekstorm::index::{IndexMetaObject, Clustering,LexicalSimilarity,TokenizerType,StopwordType,FrequentwordType,AccessType,StemmerType,NgramSet,DocumentCompression,create_index};
-    use seekstorm::vector::{Embedding, Inference, Model, Precision, Quantization};
-    use seekstorm::vector_similarity::VectorSimilarity;
+    use seekstorm::prelude::*;
 
    let index_path=Path::new("tests/index_test/");
 
@@ -1329,28 +1662,18 @@ create index
     {"field":"index","field_type":"Text","store":true,"index_lexical":false,"index_vector":false}]"#;
     let schema=serde_json::from_str(schema_json).unwrap();
 
-    let meta = IndexMetaObject {
-        id: 0,
+    let index_config = IndexConfig {
         name: "test_index".into(),
-        lexical_similarity: LexicalSimilarity::Bm25f,
-        tokenizer: TokenizerType::UnicodeAlphanumeric,
-        stemmer: StemmerType::None,
-        stop_words: StopwordType::None ,
-        frequent_words: FrequentwordType::English,
-        ngram_indexing: NgramSet::SingleTerm as u8 ,
-        document_compression: DocumentCompression::Snappy,
-        access_type: AccessType::Mmap,
-        spelling_correction: None,
-        query_completion: None,
         clustering: Clustering::None,
         inference: Inference::External { dimensions: 128, precision: Precision::F32,  quantization: Quantization::None,similarity:VectorSimilarity::Euclidean },
+        segment_number_bits:11,
+        ..Default::default()
     };
     
-    let segment_number_bits1=11;
-    let index_arc=create_index(index_path,meta,&schema,&Vec::new(),segment_number_bits1,false,None).await.unwrap();
+    let index_arc=create_index(index_path,index_config,&schema,&[]).await.unwrap();
     let index=index_arc.read().await;
 
-    let result=index.meta.id;
+    let result=index.index_config.id;
     assert_eq!(result, 0);
 
 # });
@@ -1361,8 +1684,7 @@ index documents/vectors
 # tokio_test::block_on(async {
 
     use std::path::Path;
-    use seekstorm::index::{IndexDocuments,open_index};
-    use seekstorm::commit::Commit;
+    use seekstorm::prelude::*;
 
     // open index
     let index_path=Path::new("tests/index_test/");
@@ -1390,12 +1712,7 @@ query documents/vectors
 # tokio_test::block_on(async {
 
     use std::path::Path;
-    use seekstorm::index::{IndexDocuments,open_index};
-    use seekstorm::search::{Search,SearchMode,QueryType,ResultType,QueryFacet,QueryRewriting};
-    use seekstorm::vector_similarity::{AnnMode, VectorSimilarity};
-    use seekstorm::commit::Commit;
-    use seekstorm::vector::Embedding;
-    use seekstorm::highlighter::{Highlight,highlighter};
+    use seekstorm::prelude::*;
     use std::collections::HashSet;
 
   // open index
@@ -1405,41 +1722,40 @@ query documents/vectors
     let result=index_arc.read().await.indexed_doc_count().await;
     assert_eq!(result, 3);
 
-    let query=String::new();
     let query_vector = vec![0.001, 0.002, 0.003, 0.004, 0.005, 0.006, 0.007, 0.008, 0.009, 0.010, 0.011, 0.012, 0.013, 0.014, 0.015, 0.016, 0.017, 0.018, 0.019, 0.020, 0.021, 0.022, 0.023, 0.024, 0.025, 0.026, 0.027, 0.028, 0.029, 0.030, 0.031, 0.032, 0.033, 0.034, 0.035, 0.036, 0.037, 0.038, 0.039, 0.040, 0.041, 0.042, 0.043, 0.044, 0.045, 0.046, 0.047, 0.048, 0.049, 0.050, 0.051, 0.052, 0.053, 0.054, 0.055, 0.056, 0.057, 0.058, 0.059, 0.060, 0.061, 0.062, 0.063, 0.064, 0.065, 0.066, 0.067, 0.068, 0.069, 0.070, 0.071, 0.072, 0.073, 0.074, 0.075, 0.076, 0.077, 0.078, 0.079, 0.080, 0.081, 0.082, 0.083, 0.084, 0.085, 0.086, 0.087, 0.088, 0.089, 0.090, 0.091, 0.092, 0.093, 0.094, 0.095, 0.096, 0.097, 0.098, 0.099, 0.100, 0.101, 0.102, 0.103, 0.104, 0.105, 0.106, 0.107, 0.108, 0.109, 0.110, 0.111, 0.112, 0.113, 0.114, 0.115, 0.116, 0.117, 0.118, 0.119, 0.120, 0.121, 0.122, 0.123, 0.124, 0.125, 0.126, 0.127, 0.128];
-    let query_embedding=Embedding::F32(query_vector);
     let result_object = index_arc
         .search(
-            query,
-            Some(query_embedding),
-            QueryType::Union,
-            SearchMode::Vector { similarity_threshold: None, ann_mode: AnnMode::All },
-            false,
-            0,
-            10,
-            ResultType::TopkCount,
-            false,
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            QueryRewriting::SearchOnly,
+            SearchRequest {
+                query_vector: Some(QueryVector::VecF32(query_vector)),
+                query_type_default: QueryType::Union,
+                search_mode: SearchMode::Vector { similarity_threshold: None, ann_mode: AnnMode::All },
+                offset: 0,
+                length: 10,
+                result_type: ResultType::TopkCount,
+                query_rewriting:  QueryRewriting::SearchOnly,
+                ..Default::default()
+            }
         )
         .await;
 
     let result=result_object.results.len();
     assert_eq!(result, 3);
 
-    let result=result_object.result_count;
+    let result=result_object.count;
     assert_eq!(result, 3);
 
-    let result=result_object.result_count_total;
+    let result=result_object.count_total;
     assert_eq!(result, 3);
 
 # });
 ```
 
+</details>
+
 ### Vector search: SIFT1M dataset
+
+<details>
+<summary>Show code</summary>
 
 - 1 million vectors, 128 dimensions, f32 precision  
 - nprobe=16 -> recall@10=95%, average latency=188 microseconds  
@@ -1453,9 +1769,7 @@ create index
 
     use std::path::Path;
     use std::sync::{Arc, RwLock};
-    use seekstorm::index::{IndexMetaObject, Clustering,LexicalSimilarity,TokenizerType,StopwordType,FrequentwordType,AccessType,StemmerType,NgramSet,DocumentCompression,create_index};
-    use seekstorm::vector::{Embedding, Inference, Model, Precision, Quantization};
-    use seekstorm::vector_similarity::VectorSimilarity;
+    use seekstorm::prelude::*;
 
    let index_path=Path::new("tests/index_test/");
 
@@ -1464,28 +1778,17 @@ create index
     {"field":"index","field_type":"Text","store":true,"index_lexical":false,"index_vector":false}]"#;
     let schema=serde_json::from_str(schema_json).unwrap();
 
-    let meta = IndexMetaObject {
-        id: 0,
+    let index_config = IndexConfig {
         name: "test_index".into(),
-        lexical_similarity: LexicalSimilarity::Bm25f,
-        tokenizer: TokenizerType::UnicodeAlphanumeric,
-        stemmer: StemmerType::None,
-        stop_words: StopwordType::None ,
-        frequent_words: FrequentwordType::English,
-        ngram_indexing: NgramSet::SingleTerm as u8 ,
-        document_compression: DocumentCompression::Snappy,
-        access_type: AccessType::Mmap,
-        spelling_correction: None,
-        query_completion: None,
         clustering: Clustering::Auto,
         inference: Inference::External { dimensions: 128, precision: Precision::F32, quantization: Quantization::ScalarQuantizationI8, similarity:VectorSimilarity::Euclidean },
+        ..Default::default()
     };
     
-    let segment_number_bits1=11;
-    let index_arc=create_index(index_path,meta,&schema,&Vec::new(),segment_number_bits1,false,None).await.unwrap();
+    let index_arc=create_index(index_path,index_config,&schema,&[]).await.unwrap();
     let index=index_arc.read().await;
 
-    let result=index.meta.id;
+    let result=index.index_config.id;
     assert_eq!(result, 0);
 
 # });
@@ -1496,9 +1799,7 @@ index documents/vectors
 # tokio_test::block_on(async {
 
     use std::path::Path;
-    use seekstorm::index::{IndexDocuments,open_index};
-    use seekstorm::commit::Commit;
-    use seekstorm::ingest::{read_fvecs,ingest_sift};
+    use seekstorm::prelude::*;
 
     // open index
     let index_path=Path::new("tests/index_test/");
@@ -1522,13 +1823,7 @@ query documents/vectors
     use std::collections::HashSet;
     use std::time::Instant;
     use indexmap::IndexMap;
-    use seekstorm::index::{IndexDocuments,open_index};
-    use seekstorm::search::{Search,SearchMode,QueryType,ResultType,QueryFacet,QueryRewriting};
-    use seekstorm::vector_similarity::{AnnMode, VectorSimilarity};
-    use seekstorm::commit::Commit;
-    use seekstorm::vector::Embedding;
-    use seekstorm::ingest::{read_fvecs, read_ivecs, ingest_sift};
-    use seekstorm::highlighter::{Highlight,highlighter};
+    use seekstorm::prelude::*;
     use num_format::{Locale, ToFormattedString};
     use serde_json::Value;
 
@@ -1543,7 +1838,6 @@ query documents/vectors
 
     let len=10;
     let similarity_threshold=None;
-    let field_filter=Vec::new();
     let fields_hashset=HashSet::new();
 
     let mut search_time_sum=0;
@@ -1559,37 +1853,29 @@ query documents/vectors
 
             let queries_len=queries.len();
 
-            for (query_idx, query_embedding) in queries.into_iter().enumerate().take(queries_len) {
+            for (query_idx, query_vector) in queries.into_iter().enumerate().take(queries_len) {
 
                 let ground_truth_for_query:IndexMap<usize, usize> = ground_truth[query_idx].iter().take(len).enumerate().map(|(i, x)| (*x as usize, i)).collect();
-
-                let query_embedding=Embedding::F32(query_embedding);
 
                 let start_time = Instant::now();
 
                 let result_object_vector = index_arc
                 .search(
-                    query.to_string(),
-                    Some(query_embedding),
-                    QueryType::Intersection,
-                    SearchMode::Vector { similarity_threshold , ann_mode: AnnMode::Nprobe(16)},
-                    false,
-                    0,
-                    len,
-                    ResultType::Topk,
-                    false,
-                    field_filter.clone(),
-                    Vec::new(),
-                    Vec::new(),
-                    Vec::new(),
-                    QueryRewriting::SearchOnly,
+                    SearchRequest {
+                        query_vector: Some(QueryVector::VecF32(query_vector)),
+                        search_mode: SearchMode::Vector { similarity_threshold , ann_mode: AnnMode::Nprobe(16)},
+                        offset: 0,
+                        length: len,
+                        result_type: ResultType::Topk,
+                        ..Default::default()
+                    }
                 )
                 .await;
 
                 let search_time = start_time.elapsed().as_nanos() as i64;
                 search_time_sum+=search_time;
                 results_sum+=result_object_vector.results.len();
-                result_count_total_sum+=result_object_vector.result_count_total;
+                result_count_total_sum+=result_object_vector.count_total;
                 observed_cluster_count_sum+=result_object_vector.observed_cluster_count;
                 observed_vector_count_sum+=result_object_vector.observed_vector_count;
 
@@ -1630,191 +1916,17 @@ query documents/vectors
 # });
 ```
 
----
-
-## Demo time 
-
-### Build a Wikipedia search engine with the SeekStorm server
-
-A quick step-by-step tutorial on how to build a Wikipedia search engine from a Wikipedia corpus using the SeekStorm server in 5 easy steps.
-
-<img src="assets/wikipedia_demo.png" width="800">
-
-**Download SeekStorm**
-
-[Download SeekStorm from the GitHub repository](https://github.com/SeekStorm/SeekStorm/archive/refs/heads/main.zip)  
-Unzip in a directory of your choice, open in Visual Studio code.
-
-or alternatively
-
-```text
-git clone https://github.com/SeekStorm/SeekStorm.git
-```
-
-**Build SeekStorm**
-
-Install Rust (if not yet present): https://www.rust-lang.org/tools/install  
-
-In the terminal of Visual Studio Code type:
-```text
-cargo build --release
-```
-
-**Get Wikipedia corpus**
-
-Preprocessed English Wikipedia corpus (5,032,105 documents, 8,28 GB decompressed). 
-Although wiki-articles.json has a .JSON extension, it is not a valid JSON file. 
-It is a text file, where every line contains a JSON object with url, title and body attributes. 
-The format is called [ndjson](https://github.com/ndjson/ndjson-spec) ("Newline delimited JSON").
-
-[Download Wikipedia corpus](https://www.dropbox.com/s/wwnfnu441w1ec9p/wiki-articles.json.bz2?dl=0)
-
-Decompresss Wikipedia corpus. 
-
-https://gnuwin32.sourceforge.net/packages/bzip2.htm
-```text
-bunzip2 wiki-articles.json.bz2
-```
-
-Move the decompressed wiki-articles.json to the release directory
-
-**Start SeekStorm server**
-```text
-cd target/release
-```
-```text
-./seekstorm_server local_ip="0.0.0.0" local_port=80
-```
-
-**Indexing** 
-
-Type 'ingest' into the command line of the running SeekStorm server: 
-```text
-ingest
-```
-
-This creates the demo index  and indexes the local wikipedia file.
-
-<img src="assets/server_info.png" width="800" alt="server info">
-<br>
-
-**Start searching within the embedded WebUI**
-
-Open embedded Web UI in browser: [http://127.0.0.1](http://127.0.0.1)
-
-Enter a query into the search box 
-
-**Testing the REST API endpoints**
-
-Open src/seekstorm_server/test_api.rest in VSC together with the VSC extension "Rest client" to execute API calls and inspect responses
-
-[interactive API endpoint examples](https://github.com/SeekStorm/SeekStorm/blob/main/src/seekstorm_server/test_api.rest)
-
-Set the 'individual API key' in test_api.rest to the api key displayed in the server console when you typed 'index' above.
-
-**Remove demo index**
-
-Type 'delete' into the command line of the running SeekStorm server: 
-```text
-delete
-```
-
-**Shutdown server**
-
-Type 'quit' into the commandline of the running SeekStorm server.
-```text
-quit
-```
-
-**Customizing**
-
-Do you want to use something similar for your own project?
-Have a look at the [ingest](/src/seekstorm_server/README.md#console-commands) and [web UI](/src/seekstorm_server/README.md#open-embedded-web-ui-in-browser) documentation.
-
-
-
-
-
-### Build a PDF search engine with the SeekStorm server
-
-A quick step-by-step tutorial on how to build a PDF search engine from a directory that contains PDF files using the SeekStorm server.  
-Make all your scientific papers, ebooks, resumes, reports, contracts, documentation, manuals, letters, bank statements, invoices, delivery notes searchable - at home or in your organisation.  
-
-<img src="assets/pdf_search.png" width="800">
-
-**Build SeekStorm**
-
-Install Rust (if not yet present): https://www.rust-lang.org/tools/install  
-
-In the terminal of Visual Studio Code type:
-```text
-cargo build --release
-```
-
-**Download PDFium**
-
-Download and copy the Pdfium library into the same folder as the seekstorm_server.exe: https://github.com/bblanchon/pdfium-binaries
-
-**Start SeekStorm server**
-```text
-cd target/release
-```
-```text
-./seekstorm_server local_ip="0.0.0.0" local_port=80
-```
-
-**Indexing** 
-
-Choose a directory that contains PDF files you want to index and search, e.g. your documents or download directory.
-
-Type 'ingest' into the command line of the running SeekStorm server: 
-```text
-ingest C:\Users\JohnDoe\Downloads
-```
-
-This creates the pdf_index and indexes all PDF files from the specified directory, including subdirectories.
-
-**Start searching within the embedded WebUI**
-
-Open embedded Web UI in browser: [http://127.0.0.1](http://127.0.0.1)
-
-Enter a query into the search box 
-
-**Remove demo index**
-
-Type 'delete' into the command line of the running SeekStorm server: 
-```text
-delete
-```
-
-**Shutdown server**
-
-Type 'quit' into the commandline of the running SeekStorm server.
-```text
-quit
-```
-
-
-
-
-
-### Online Demo: DeepHN Hacker News search
-
-Full-text search 30M Hacker News posts AND linked web pages
-
-[DeepHN.org](https://deephn.org/)
-
-<img src="assets/deephn_demo.png" width="800">
-
-The DeepHN demo is still based on the SeekStorm C# codebase.  
-We are currently porting all required missing features.  
-See roadmap below.  
+</details>
 
 ---
 
 ## Blog Posts
 
 - Search
+  - [SeekStorm sharding performance unleashed - updated benchmarks](https://seekstorm.com/blog/seekstorm-sharding-performance-unleashed-updated-benchmarks/)
+  - [Introducing the SeekStorm MCP server](https://seekstorm.com/blog/seekstorm-mcp-server/)
+  - [SeekStorm 3.0 adds vector search & hybrid search](https://seekstorm.com/blog/seekstorm-adds-vector_search-hybrid-search)
+  - [Document iterator and search with empty query string](https://seekstorm.com/blog/document-iterator-search-with-empty-query-string)
   - [N-gram index for faster phrase search: latency vs. size](https://seekstorm.com/blog/n-gram-indexing-for-faster-phrase-search/)
   - [SeekStorm sharded index architecture - using a multi-core processor like a miniature data center](https://seekstorm.com/blog/SeekStorm-sharded-index-architecture/)
   - [SeekStorm gets Faceted search, Geo proximity search, Result sorting](https://seekstorm.com/blog/faceted_search-geo-proximity-search/)
@@ -1825,6 +1937,7 @@ See roadmap below.
   - [Typo-tolerant Query auto-completion (QAC) - derived from indexed documents](https://seekstorm.com/blog/query-auto-completion-(QAC)/)
   - [The Pruning Radix Trie — a Radix Trie on steroids](https://seekstorm.com/blog/pruning-radix-trie/)
 - Query spelling correction
+  - [symspell_rs v7 - 3x faster lookup, 40% less memory consumption, 11x faster Damerau-Levenshtein edit distance](https://seekstorm.com/blog/symspell_rs-3x-faster-lookup-40-less-memory-11x-faster-levenshtein)
   - [Sub-millisecond compound aware automatic spelling correction](https://seekstorm.com/blog/sub-millisecond-compound-aware-automatic.spelling-correction/)
   - [SymSpell vs. BK-tree: 100x faster fuzzy string search & spell checking](https://seekstorm.com/blog/symspell-vs-bk-tree/)
   - [1000x Faster Spelling Correction algorithm](https://seekstorm.com/blog/1000x-spelling-correction/)
@@ -1836,46 +1949,43 @@ See roadmap below.
 ## Roadmap
 
 The following new features are planned to be implemented.  
-Are you missing something? Let us know via issue or discussions.
+Are you missing something? Let us know via issue or discussions, or on [Discord](https://discord.gg/FHCZbQwRE).
 
-**Improvements**
+**Done** ✅
 
-* Relevancy benchmarks: BeIR, MS MARCO
+* Native vector search
+* TurboQuant (TQ) for vector search
+* Model Context Protocol (MCP) server for Retrieval Augmented Generation (RAG) and agentic search
+* Client libraries/SDK for the SeekStorm server REST API: Rust, Python, C#, Java, TypeScript
+* SIMD for lexical and vector search: x86_64 AVX2, AArch64 NEON
 
-**New features**
+**Proof of concept**
 
-* ✅ Native vector search
-* ✅ TurboQuant (TQ) for vector search
-* Late Interaction Multimodal Retrieval
-* Geocoding, reverse geocoding, GeoJSON
-* Model Context Protocol (MCP) server for Retrieval Augmented Generation (RAG)
+* Distributed search cluster
+
+**Planned**
+
 * **Split of storage and compute**
   * Use S3 object storage as index backend
   * Use Distributed Key-Value store as index backend
-* Elasticity: automatic spawning and winding down of shards in the cloud depending on index size and load.
-* Distributed search cluster (currently PoC)
+* Elasticity: automatic spawning and winding down of shards in the cloud depending on index size and load
+* Late Interaction Multimodal Retrieval
+* Geocoding, reverse geocoding, GeoJSON
 * More tokenizer types (Japanese, Korean)
 * WebAssembly (Wasm)
 * Wrapper/bindings in JavaScript, Python, Java, C#, C, Go for the SeekStorm Rust library
-* Client libraries/SDK in JavaScript, Python, Java, C#, C, Go, Rust for the SeekStorm server REST API
-* Improved SIMD support
-  - ✅ lexical search: 
-	- ✅ x86_64 (Intel, AMD)
-	  - ✅ AVX2
-	  - AVX512
-	  - AVX10
-	- ✅ AArch64 (Apple Silicon, AWS Graviton)
-	  - ✅ NEON 
-	  - SVE/SVE2 
-	- GPU (NVIDIA)
-  - ✅ vector search: 
-	- ✅ x86_64 (Intel, AMD)
-	  - ✅ AVX2
-	  - AVX512
-	  - AVX10
-	- ✅ AArch64 (Apple Silicon, AWS Graviton)
-	  - ✅ NEON 
-	  - SVE/SVE2 
-	- GPU (NVIDIA)
+* Client library/SDK for the SeekStorm server REST API: Go, C
+* Improved SIMD support for lexical and vector search: AVX512, AVX10, SVE/SVE2, GPU (NVIDIA)
+* Relevancy benchmarks: BeIR, MS MARCO
 
+---
 
+## Issues are welcome
+
+Something doesn’t work as expected? Please [open an issue](https://github.com/SeekStorm/SeekStorm/issues) instead of working around it. If it’s a bug, it gets fixed, fast.
+Don’t know how to use a function, or it behaved differently than you expected? That’s a **documentation bug**, and we want to know about it.
+Not all heroes 🦸 write code. Some [file issues](https://github.com/SeekStorm/SeekStorm/issues), and make life better for every SeekStorm user to come.
+
+---
+
+⭐ **If SeekStorm is useful to you, please [star the repo](https://github.com/SeekStorm/SeekStorm).** Questions, ideas, missing features? Open an issue, start a discussion, or join us on [Discord](https://discord.gg/FHCZbQwRE).

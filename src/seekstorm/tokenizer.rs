@@ -136,6 +136,7 @@ pub(crate) async fn tokenizer(
     indexed_field_id: usize,
     indexed_field_number: usize,
 ) {
+    let query_type_default = query_type.clone();
     let token_per_field_max_capped = cmp::max(token_per_field_max, 65_536);
 
     let text_normalized;
@@ -152,7 +153,7 @@ pub(crate) async fn tokenizer(
                 text_normalized = text.to_ascii_lowercase();
                 for char in text_normalized.char_indices() {
                     start = match char.1 {
-                        'a'..='z' | '"' | '+' | '-' => {
+                        'a'..='z' | '"' | '+' | '-' | '|' => {
                             if !start {
                                 start_pos = char.0;
                             }
@@ -177,7 +178,7 @@ pub(crate) async fn tokenizer(
                             }
                             true
                         }
-                        '"' | '+' | '-' | '#' => {
+                        '"' | '+' | '-' | '|' | '#' => {
                             if !start {
                                 start_pos = char.0;
                             }
@@ -202,7 +203,7 @@ pub(crate) async fn tokenizer(
                             }
                             true
                         }
-                        '"' | '+' | '-' | '#' => {
+                        '"' | '+' | '-' | '|' | '#' => {
                             if !start {
                                 start_pos = char.0;
                             }
@@ -284,7 +285,7 @@ pub(crate) async fn tokenizer(
                             }
                             true
                         }
-                        '"' | '+' | '-' | '#' => {
+                        '"' | '+' | '-' | '|' | '#' => {
                             if !start {
                                 start_pos = char.0;
                             }
@@ -337,7 +338,7 @@ pub(crate) async fn tokenizer(
                             true
                         }
 
-                        '+' | '-' | '#' => start,
+                        '+' | '-' | '|' | '#' => start,
 
                         _ => {
                             if start {
@@ -361,7 +362,7 @@ pub(crate) async fn tokenizer(
                             true
                         }
 
-                        '+' | '-' | '#' => start,
+                        '+' | '-' | '|' | '#' => start,
 
                         _ => {
                             let apostroph = APOSTROPH.contains(&char.1);
@@ -440,7 +441,7 @@ pub(crate) async fn tokenizer(
                             true
                         }
 
-                        '+' | '-' | '#' => start,
+                        '+' | '-' | '|' | '#' => start,
 
                         _ => {
                             if start {
@@ -525,6 +526,8 @@ pub(crate) async fn tokenizer(
     let mut term_len_2 = 0;
 
     let mut non_unique_terms_raw = Vec::new();
+    let mut intersection_op_count = 0;
+    let mut union_op_count = 0;
 
     for term_string in non_unique_terms_line.iter_mut() {
         if is_query {
@@ -534,10 +537,12 @@ pub(crate) async fn tokenizer(
                 query_type.clone()
             };
             if term_string.starts_with('+') {
-                if query_type != &QueryType::Phrase {
-                    *query_type = QueryType::Intersection;
-                }
                 query_type_term = QueryType::Intersection;
+                intersection_op_count += 1;
+                *term_string = &term_string[1..];
+            } else if term_string.starts_with('|') {
+                union_op_count += 1;
+                query_type_term = QueryType::Union;
                 *term_string = &term_string[1..];
             } else if term_string.starts_with('-') {
                 query_type_term = QueryType::Not;
@@ -887,6 +892,12 @@ pub(crate) async fn tokenizer(
 
     if is_query {
         let len = non_unique_terms_raw.len();
+
+        if query_type_default == QueryType::Union && intersection_op_count == len {
+            *query_type = QueryType::Intersection;
+        } else if query_type_default == QueryType::Intersection && union_op_count > 0 {
+            *query_type = QueryType::Union;
+        }
 
         let mut term_0;
         let mut term_frequent_0;
@@ -1380,7 +1391,7 @@ pub(crate) async fn tokenizer(
 }
 
 /// Parse a string into words, using the specified tokenizer type.
-pub fn tokenizer_lite(
+pub(crate) fn tokenizer_lite(
     text: &str,
     tokenizer: &TokenizerType,
     index: &Shard,
@@ -1397,7 +1408,7 @@ pub fn tokenizer_lite(
             text_normalized = text.to_ascii_lowercase();
             for char in text_normalized.char_indices() {
                 start = match char.1 {
-                    'a'..='z' | '"' | '+' | '-' => {
+                    'a'..='z' | '"' | '+' | '-' | '|' => {
                         if !start {
                             start_pos = char.0;
                         }
@@ -1423,7 +1434,7 @@ pub fn tokenizer_lite(
                         }
                         true
                     }
-                    '"' | '+' | '-' | '#' => {
+                    '"' | '+' | '-' | '|' | '#' => {
                         if !start {
                             start_pos = char.0;
                         }
@@ -1449,7 +1460,7 @@ pub fn tokenizer_lite(
                         }
                         true
                     }
-                    '"' | '+' | '-' | '#' => {
+                    '"' | '+' | '-' | '|' | '#' => {
                         if !start {
                             start_pos = char.0;
                         }
@@ -1533,7 +1544,7 @@ pub fn tokenizer_lite(
                         }
                         true
                     }
-                    '"' | '+' | '-' | '#' => {
+                    '"' | '+' | '-' | '|' | '#' => {
                         if !start {
                             start_pos = char.0;
                         }
@@ -1617,7 +1628,10 @@ pub fn tokenizer_lite(
         } else {
             query_type.clone()
         };
-        if term_string.starts_with('+') || term_string.starts_with('-') {
+        if term_string.starts_with('+')
+            || term_string.starts_with('-')
+            || term_string.starts_with('|')
+        {
             return Vec::new();
         }
         if term_string.starts_with('\"') {
@@ -1655,4 +1669,75 @@ pub fn tokenizer_lite(
     }
 
     non_unique_terms_raw
+}
+
+#[test]
+fn tokenizer_fold_diacritics_basic() {
+    let text = "café";
+    let folded = fold_diacritics_accents_ligatures_zalgo_umlaut(text);
+    assert_eq!(folded, "cafe");
+}
+
+#[test]
+fn tokenizer_fold_umlauts() {
+    assert_eq!(
+        fold_diacritics_accents_ligatures_zalgo_umlaut("Äpfel"),
+        "aepfel"
+    );
+    assert_eq!(fold_diacritics_accents_ligatures_zalgo_umlaut("Öl"), "oel");
+    assert_eq!(
+        fold_diacritics_accents_ligatures_zalgo_umlaut("Übermensch"),
+        "uebermensch"
+    );
+}
+
+#[test]
+fn tokenizer_fold_special_chars() {
+    assert_eq!(
+        fold_diacritics_accents_ligatures_zalgo_umlaut("naïve"),
+        "naive"
+    );
+    assert_eq!(
+        fold_diacritics_accents_ligatures_zalgo_umlaut("résumé"),
+        "resume"
+    );
+    assert_eq!(
+        fold_diacritics_accents_ligatures_zalgo_umlaut("Łódź"),
+        "lodz"
+    );
+}
+
+#[test]
+fn tokenizer_fold_ligatures() {
+    assert_eq!(
+        fold_diacritics_accents_ligatures_zalgo_umlaut("ﬀlakes"),
+        "fflakes"
+    );
+    assert_eq!(
+        fold_diacritics_accents_ligatures_zalgo_umlaut("ﬁne"),
+        "fine"
+    );
+    assert_eq!(
+        fold_diacritics_accents_ligatures_zalgo_umlaut("ﬂoor"),
+        "floor"
+    );
+}
+
+#[test]
+fn tokenizer_fold_roman_numerals() {
+    assert_eq!(fold_diacritics_accents_ligatures_zalgo_umlaut("ⅰ"), "i");
+    assert_eq!(fold_diacritics_accents_ligatures_zalgo_umlaut("ⅱ"), "ii");
+    assert_eq!(fold_diacritics_accents_ligatures_zalgo_umlaut("ⅷ"), "viii");
+}
+
+#[test]
+fn tokenizer_fold_mixed() {
+    let text = "CAFÉ naïve Łódź";
+    let folded = fold_diacritics_accents_ligatures_zalgo_umlaut(text);
+    assert_eq!(folded, "cafe naive lodz");
+}
+
+#[test]
+fn tokenizer_fold_empty() {
+    assert_eq!(fold_diacritics_accents_ligatures_zalgo_umlaut(""), "");
 }

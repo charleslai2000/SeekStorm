@@ -55,7 +55,7 @@ impl Shard {
 
         let doc_id_local = doc_id & 0b11111111_11111111;
 
-        let mut doc = if self.meta.access_type == AccessType::Ram || is_uncommitted {
+        let mut doc = if self.index_config.access_type == AccessType::Ram || is_uncommitted {
             let docstore_pointer_docs = if is_uncommitted {
                 &self.compressed_docstore_segment_block_buffer
             } else {
@@ -71,13 +71,13 @@ impl Shard {
                 read_u32(docstore_pointer_docs, position - 4) as usize
             };
 
-            if previous_pointer == pointer {
+            if previous_pointer >= pointer || pointer > docstore_pointer_docs.len() {
                 return Err("not found".to_owned());
             }
 
             let compressed_doc = &docstore_pointer_docs[previous_pointer..pointer];
 
-            match self.meta.document_compression {
+            match self.index_config.document_compression {
                 DocumentCompression::None => {
                     let doc: Document = serde_json::from_slice(compressed_doc).unwrap();
                     doc
@@ -91,7 +91,7 @@ impl Shard {
                 }
                 DocumentCompression::Lz4 => {
                     let decompressed_doc =
-                        lz4_flex::decompress_size_prepended(compressed_doc).unwrap();
+                        lz4_flex::block::decompress_size_prepended(compressed_doc).unwrap();
                     let doc: Document = serde_json::from_slice(&decompressed_doc).unwrap();
                     doc
                 }
@@ -104,29 +104,26 @@ impl Shard {
         } else {
             let level = doc_id >> 16;
 
-            let pointer;
-            let previous_pointer;
             let position =
                 self.level_index[level].docstore_pointer_docs_pointer + (doc_id_local * 4);
 
-            if doc_id_local == 0 {
-                previous_pointer = ROARING_BLOCK_SIZE * 4;
-                pointer = read_u32(&self.docstore_file_mmap, position) as usize;
+            let table_base = self.level_index[level].docstore_pointer_docs_pointer;
+            let pointer = read_u32(&self.docstore_file_mmap, position) as usize;
+            let previous_pointer = if doc_id_local == 0 {
+                ROARING_BLOCK_SIZE * 4
             } else {
-                previous_pointer = read_u32(&self.docstore_file_mmap, position - 4) as usize;
-                pointer = read_u32(&self.docstore_file_mmap, position) as usize;
+                read_u32(&self.docstore_file_mmap, position - 4) as usize
             };
 
-            if previous_pointer == pointer {
+            let start = table_base.saturating_add(previous_pointer);
+            let end = table_base.saturating_add(pointer);
+            if previous_pointer >= pointer || end > self.docstore_file_mmap.len() {
                 return Err(format!("not found {} {}", previous_pointer, pointer));
             }
 
-            let compressed_doc = &self.docstore_file_mmap[(self.level_index[level]
-                .docstore_pointer_docs_pointer
-                + previous_pointer)
-                ..(self.level_index[level].docstore_pointer_docs_pointer + pointer)];
+            let compressed_doc = &self.docstore_file_mmap[start..end];
 
-            match self.meta.document_compression {
+            match self.index_config.document_compression {
                 DocumentCompression::None => {
                     let doc: Document = serde_json::from_slice(compressed_doc).unwrap();
                     doc
@@ -140,7 +137,7 @@ impl Shard {
                 }
                 DocumentCompression::Lz4 => {
                     let decompressed_doc =
-                        lz4_flex::decompress_size_prepended(compressed_doc).unwrap();
+                        lz4_flex::block::decompress_size_prepended(compressed_doc).unwrap();
                     let doc: Document = serde_json::from_slice(&decompressed_doc).unwrap();
                     doc
                 }
@@ -238,10 +235,15 @@ impl Shard {
         }
 
         if document.is_empty() {
+            write_u32(
+                self.compressed_docstore_segment_block_buffer.len() as u32,
+                &mut self.compressed_docstore_segment_block_buffer,
+                (doc_id & 0b11111111_11111111) * 4,
+            );
             return;
         }
 
-        let mut compressed = match self.meta.document_compression {
+        let mut compressed = match self.index_config.document_compression {
             DocumentCompression::None => serde_json::to_vec(&document).unwrap(),
             DocumentCompression::Snappy => {
                 let serialized = serde_json::to_vec(&document).unwrap();
@@ -249,7 +251,7 @@ impl Shard {
             }
             DocumentCompression::Lz4 => {
                 let serialized = serde_json::to_vec(&document).unwrap();
-                lz4_flex::compress_prepend_size(&serialized)
+                lz4_flex::block::compress_prepend_size(&serialized)
             }
             DocumentCompression::Zstd => {
                 let serialized = serde_json::to_vec(&document).unwrap();
@@ -317,7 +319,7 @@ impl Shard {
                 .docstore_file
                 .write(&self.compressed_docstore_segment_block_buffer[4 * ROARING_BLOCK_SIZE..]);
 
-            if self.meta.access_type == AccessType::Ram {
+            if self.index_config.access_type == AccessType::Ram {
                 self.level_index[level]
                     .docstore_pointer_docs
                     .extend_from_slice(
@@ -342,13 +344,12 @@ impl Shard {
                 .docstore_file
                 .write(&self.compressed_docstore_segment_block_buffer);
 
-            if self.meta.access_type == AccessType::Ram {
-                self.level_index[level].docstore_pointer_docs.append(
-                    &mut self
-                        .compressed_docstore_segment_block_buffer
-                        .drain(..)
-                        .collect(),
-                );
+            if self.index_config.access_type == AccessType::Ram {
+                self.level_index[level]
+                    .docstore_pointer_docs
+                    .append(&mut std::mem::take(
+                        &mut self.compressed_docstore_segment_block_buffer,
+                    ));
             }
         }
 
@@ -356,7 +357,7 @@ impl Shard {
 
         self.compressed_docstore_segment_block_buffer = vec![0; ROARING_BLOCK_SIZE * 4];
 
-        if self.meta.access_type == AccessType::Mmap {
+        if self.index_config.access_type == AccessType::Mmap {
             self.docstore_file_mmap =
                 unsafe { Mmap::map(&self.docstore_file).expect("Unable to create Mmap") };
         }
@@ -365,6 +366,7 @@ impl Shard {
 
 impl Index {
     /// Get file for document id
+    ///
     /// Arguments:
     /// * `doc_id`: Document ID that specifies which file to load from the document store of the index.
     ///   ⚠️ Use search or get_iterator first to obtain a valid doc_id. Document IDs are not guaranteed to be continuous and gapless!
@@ -382,9 +384,11 @@ impl Index {
     }
 
     /// Get document for document id
+    ///
     /// Arguments:
     /// * `doc_id`: Document ID that specifies which document to load from the document store of the index.
     ///   ⚠️ Use search or get_iterator first to obtain a valid doc_id. Document IDs are not guaranteed to be continuous and gapless!
+    ///
     /// * `include_uncommitted`: Return also documents which have not yet been committed.
     /// * `highlighter_option`: Specifies the extraction of keyword-in-context (KWIC) fragments from fields in documents, and the highlighting of the query terms within.
     /// * `fields`: Specifies which of the stored fields to return with each document. Default: If empty return all stored fields

@@ -5,6 +5,579 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [5.5.0] - 2026-12-27
+
+### Fixed
+
+- Fixed **phrase queries** that consist solely of **repeated terms**, like "alpha alpha" or "the the":
+  - Documents where the repeated terms are not adjacent are no longer returned or counted. Fixed for all result types (`Topk`, `TopkCount`, `Count`), for both committed and uncommitted documents (realtime search).
+  - Phrases of a repeated frequent word, like "the the", no longer return the unfiltered results of the single word.
+  - Fixed incomplete result counts for indexes with more than 65,536 documents per shard.
+  - Fixed a crash for indexes with a single indexed field, if a document contains many occurrences of the term.
+- Fixed **phrase queries combined with a field filter** in multi-field indexes, where matching documents could be missed or wrong documents returned. Fixed for both committed and uncommitted documents.
+- Fixed **phrase queries in indexes with three or more indexed fields**, where matches in the third field could be missed or wrongly reported. Fixed for both committed and uncommitted documents.
+- Fixed **multi-term queries with a field filter** returning no results, if the index has only a single indexed field. The redundant field filter is now ignored.
+
+- Keep query matches in truncated highlight fragments. PR #92 by @yqia03
+
+### Added
+
+- Added tests for repeated-term phrases, phrases in multi-field indexes, and field filters, covering all result types, and both committed and uncommitted documents.
+
+### Changed
+
+- ⚠️ **Index format changed** (`INDEX_FORMAT_VERSION_MAJOR` 6 -> 7): existing indexes have to be recreated.
+- Upgraded `gxhash` from 3.5.0 to 5.0.0 (faster hashing). `gxhash` 5 generates different hash values than `gxhash` 3.
+- The hash function an index was created with is now stored in `index.json`: `hash_type`, `hash_version_major`, and `hash_fingerprint`.
+  `open_index` returns an `incompatible index hash` error if they differ from the current build. Previously, such an index opened normally, but searches returned no results.
+  This happens e.g. when an index is created with the `gxhash` feature and opened without it, or if the hash values change after an `ahash` update.
+- The `gxhash` version is now pinned to 5.0.0, the `ahash` version is pinned to 0.8.17 for improved index compatibility.
+
+- smallvec updated from v1.16.7 to v2.0.0. Signature changes applied.
+
+## [5.4.1] - 2026-12-21
+
+### Improved
+
+- Faster result aggregation from multi-sharded index, resulting in up to 3× faster query speed, especially for higher `Topk` and `TopkCount` (100, 1000).
+
+### Added
+
+- `cargo bench` now displays mean and median latencies.
+- Added verification data sets for `cargo bench` for `result_length=10, 100, 1000`.
+
+- Faster query speed on WSL or other Virtualized environments where physical CPU detection is unreliable. All cores can be now utilized by setting the number of cores manually.
+- `SpinConfig.physical_cores: Option<usize>`
+  Allows to **manually** set the number of physical CPU cores. If `None` (default), the number of physical CPU cores is detected **automatically**.
+  On WSL or other Virtualized environments where physical CPU detection may be unreliable, this can be set manually.
+  The number of resulting worker threads to equals to the number of physical CPU cores minus one.
+  Usage: set this before the first query is issued, e.g. before create_index or open_index: `set_spin_config(SpinConfig { spin_window: Duration::from_micros(20000),physical_cores:Some(14), ..Default::default()})`
+  Set this in combination with manually setting the shard number: `let mut index_arc = create_index(&index_path, index_config, &schema, &[]).force_shard_number(14).await.unwrap();`
+
+### Fixed
+
+- Fixed query_facets, result_sort, return_documents for single shard index.
+
+## [5.4.0] - 2026-12-14
+
+### Added
+
+- perf: improved query and indexing speed by up to 2.67× (167%) by keeping threads hot with a spin pool and using mimalloc as the memory allocator:
+  - MS Windows / 14 cores
+    - `Count`: 2.42× (142%) faster
+    - `TopK`: 1.58× (58%) faster
+    - `TopkCount`: 1.52× (52%) faster
+    - Indexing: 2.67× (167%) faster
+  - Linux / WSL 2 / 10 cores
+    - `Count`: 1.72× (72%) faster
+    - `TopK`: 1.43× (43%) faster
+    - `TopkCount`: 1.39× (39%) faster
+    - Indexing: 1.33× (33%) faster
+- **Spin pool for multi-shard query fan-out (`ParallelSearch::Adaptive`)**: lower query latency for indices with multiple shards, for lexical, vector and hybrid search.
+  - A query on a multi-shard index is dispatched to one task per shard. With Tokio, every dispatch and join can require a thread wake-up (~13 µs hot, several 100 µs cold for 14 shards, even with negligible work per shard).
+  - The new global spin pool uses persistent worker threads that busy-poll for a short window after each query and then park. Dispatch and join are plain atomic operations (~0.5 µs for 14 shards, hot). The first shard runs on the calling thread.
+  - **Adaptive** switches automatically per query between the spin pool and Tokio. Queries fall back to Tokio if the pool queue is full (concurrent queries), under sustained overload (cooldown), if a shard is write-locked, if the index has more shards than the pool can run in parallel (physical cores), or if uncommitted text chunks still have to be embedded.
+  - Opt-in per index via the new `IndexConfig::parallel_search` field (`ParallelSearch::Tokio` is the default, with unchanged behavior) and the builder method `IndexConfig::parallel_search()`. The pool is global, shared by all indices, and created on the first adaptive query.
+  - Tunable via `set_spin_config(SpinConfig { spin_window, contention_cooldown, queue_limit })`, called before the first adaptive query. Defaults: 200 µs spin window, 500 ms cooldown, queue limit 3.
+  - The price is CPU time: spinning workers keep up to one core per shard busy for `spin_window` after each query. It pays off when queries follow each other closely (bursts, high query rates, benchmarks), where the workers are still hot, and for sparse queries with a large work per shard (roughly >= 100 µs). Tokio remains the better choice for high query concurrency and for multi-tenant servers with many mostly idle indices.
+
+- **mimalloc is strongly recommended for `ParallelSearch::Adaptive`** (optional for `ParallelSearch::Tokio`).
+  - **What it does:** mimalloc is a general-purpose memory allocator (Microsoft) with per-thread heaps. It replaces the system allocator of the whole process. It is not a SeekStorm feature, and SeekStorm does not set an allocator itself.
+  - **Why Adaptive needs it:** all shard searches of a query start at the same moment on the spin pool threads, and a shard search allocates (result lists, heaps, hash maps). With the Windows system allocator, these simultaneous allocations contend with each other. In our measurements (Windows, 14 shards, 5 M documents, query "the") the median latency of the adaptive path dropped from 119 to 19 µs (Count), from 458 to 25 µs (Topk), and from 691 to 133 µs (TopkCount, before an unrelated fix of the cached-result clone), and was lower than Tokio with mimalloc in all cases. Tokio, whose tasks start staggered, benefits much less (Count 67 → 47 µs, Topk 103 → 83 µs).
+  - **Tokio:** optional. It can reduce latency and allocator overhead, but the gain is moderate and not measured on all platforms. Linux/WSL results with and without mimalloc have not been measured yet, so measure before relying on it there.
+  - **How to add it:** in the `Cargo.toml` of your **binary** (application, server, benchmark; never in a library crate):
+    ```toml
+    [dependencies]
+    mimalloc = "0.1"
+    ```
+    and once at the top level of your application, e.g. in `main.rs`:
+    ```rust
+    #[global_allocator]
+    static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+    ```
+  - **Notes:** a program can have only one global allocator, so a library must not set it. mimalloc compiles C code, so a C compiler is needed (MSVC on Windows, gcc/clang on Linux). It releases memory to the operating system differently than the system allocator, so observe the RSS of long-running servers.
+
+### Changed
+
+- `IndexConfig` has a new public field `parallel_search`. Code that constructs `IndexConfig` with a struct literal needs to add `parallel_search: Default::default()` or `..Default::default()`.
+- Lexical and vector search of a single shard now share one code path for the Tokio and the spin pool fan-out (`search_shard_locked`).
+
+### Improved
+
+- Integrated benchmark improved.
+- Test coverage of the SeekStorm library significantly improved. Check the test coverage with:
+  - `cargo install cargo-llvm-cov`
+  - `cargo llvm-cov -p seekstorm`
+
+### Fixed
+
+- Geo-search
+  - Fixed an issue, where the radius filter returns nothing when its bounding box crosses the equator or the prime meridian.
+  - Fixed the bounding box calculation that was was too small for large radii at high latitudes, which could have led to missing results.
+
+## [5.3.0] - 2026-11-28
+
+### Added
+
+- Support for **mixed queries**, containing intersection (AND, MUST, conjunction, required, mandatory) **and** union (OR, SHOULD, disjunction, optional): e.g. '+climate policy'.
+
+- blink-code-16M, a fast static embedding model for code retrieval by Minish, supersedes potion-code-16M-v2.
+
+### Updated
+
+- Updated [queries](seekstorm\benches\test_data\search-benchmark-game-queries.txt) for `cargo bench`, now including negated and mixed intersection_union queries.
+
+### Fixed
+
+- Fix panicking rollback of an incomplete level (RAM access type). PR #89 by @kitalia
+
+## [5.2.1] - 2026-11-23
+
+### Changed
+
+- The [unmaintained chrono crate](https://osv.dev/vulnerability/RUSTSEC-2026-0543) has been replaced with [jiff](https://crates.io/crates/jiff).
+
+## [5.2.0] - 2026-11-23
+
+### Improved
+
+- 7.1x (Wikipedia) ... 14.8x (SIFT1M) faster vector indexing (faster clustering at same recall and query latency).
+
+### Changed
+
+- Updated stemmers to Snowball 3.2.0. Indices using stemming should be rebuilt after this update.
+
+### Added
+
+- blink-multilingual-64M, a fast multilingual static embedding model by Minish, mostly supersedes potion-multilingual-128M,at half the size.
+
+## [5.1.0] - 2026-11-15
+
+### Added
+
+- **Prelude** added as convenient re-exports for the most common SeekStorm types and traits: `use seekstorm::prelude::*;`.
+- An additional query operator is recognized within the `query_string`: `|` (OR,  disjunction,  union). Previously only the query operators `+` `-` `""` had been recognized.
+  The `|` query operator within the `query_string` will overwrite any previously set `query_type_default: QueryType::Intersection`.
+- blink-8M, a fast English static embedding model by Minish, fully supersedes potion-base-8M, being the same size but better on every task.
+
+### Changed
+
+- The `SearchRequest.return_documents` default is now set also for the library to `Some(DocumentOption {fields: Vec::new(),distance_fields: Vec::new(), highlights: Vec::new(),})`.
+  This means that the document with all fields is returned directly as result of a search request.
+  Added a doc comment about incurred latency and benchmarking implications: For benchmarking set `SearchRequest.return_documents: None` to allow for a for a fair comparison.
+- `SchemaField::new("title")` has now only `name` as obligatory parameter, the `field_type` has become an optional setter with default `FieldType::Text`,
+  and the defaults of `store` and `index_lexical` are set to `true`.
+- `create_index()` has now a builder pattern. The two parameters `mute` and `force_shard_number` have become optional setters.
+  This makes the create_index parameters on par with the CreateIndexRequest pattern (apart from index_path, which is set automatically in the REST API).
+
+## [5.0.0] - 2026-11-11
+
+### Breaking changes
+
+- **Improved Developer usability:** simpler, more concise library API, lower entry barrier:
+  - **`search()`** takes a single `SearchRequest` struct** with `..Default::default()` and optional **chainable setters** instead of 14 positional parameters.
+  - **`delete_documents_by_query`** takes a single `SearchRequest` struct** with `..Default::default()` and optional **chainable setters** instead of 8 positional parameters.
+  - **`IndexConfig::new(name)`**: formerly `IndexMetaObject`, only the name is required, to create index metadata with **sensible defaults**, and optional **chainable setters**.
+  - **`SchemaField::new(field,field_type)`**: only name and field_type required, to create a schema field with **sensible defaults**, and **optional chainable setters**.
+  - **More concise syntax**: achieve the same API functionality with less and less verbose lines of code.
+- **Improved consistency** between REST and library API
+  - The `SearchRequestObject` (REST) and the 14 positional search() parameters (library) are merged into a **single `SearchRequest`** used by both REST and library.
+  - `similarity` has been changed to `lexical_similarity`.
+  - `SearchResultObject` (REST) and `ResultObject` (library) have been merged into a **single `SearchResult`** used by both REST and library.
+  - Previously `SearchResultObject.results` has been Vec<Document> (Json doc wit all fields), and `ResultObject.results` has been `Vec<Result>` (Struct with doc_id and score).
+    Now we have `SearchResult.results`, a `Vec<Result>` (Struct with doc_id and score) and `SearchResult.documents` with `Vec<Document>` (Json doc wit all fields).
+  - The result document related `SearchRequest` parameters `fields`, `distance_fields`, `highlights` have been moved into `return_documents=option<DocumentOption>`.
+  - This allows now both REST and library to decide via `return_documents=option<DocumentOption>` whether or not to immediately return in `SearchResult.documents` the full result document set,
+    or only selected documents via separate get_document calls.
+
+- **`search()` takes a single `SearchRequest` struct** instead of 14 positional parameters. The struct implements `Default` and has optional chainable setters.
+  - Library and REST API now use the same `SearchRequest` struct.
+  - Benefits: better developer experience (IDE autocomplete shows every field with its doc comment), and easy evolution (adding a field doesn't break callers that use `..Default::default()`).
+  - REST API (not breaking, old names remain as aliases): `realtime` is renamed to `include_uncommitted` and `query` to `query_string`, for naming parity between library and REST API.
+  - `query_string` type changed from `String` to `&str`.
+  - `query_vector` type changed from `Option<Embedding>` (old library) and `Option<Value>` (old REST) to `Option<QueryVector>` (new library and REST).
+    - REST: `query_vector` still accepts a **base64 encoded string** or an **array of f32 or i8**. REST behavior is unchanged.
+    - Library: `QueryVector` has the variants `Base64`, `VecF32` and `Embedding`.
+    - Use `encode_bytes_to_base64_string(&embedding_to_bytes_be(&Embedding::F32(fvecs)))` to get a base64 encoded string from an embedding.
+  - Usage examples:
+    ```rust
+    // before
+    let result = index_arc.search(
+        "rust".to_string(),
+        None,
+        QueryType::Intersection,
+        SearchMode::Lexical,
+        false,
+        0,
+        10,
+        ResultType::TopkCount,
+        false,
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        QueryRewriting::SearchOnly,
+    ).await;
+
+    // with default
+    let result = index.search(SearchRequest { query_string: "rust", include_uncommitted: true, ..Default::default() }).await;
+
+    // minimal
+    let result = index.search(SearchRequest::new("rust")).await;
+
+    // with setter
+    let result = index.search(SearchRequest::new("rust").length(20)).await;
+
+    // hybrid
+    let result = index.search(SearchRequest::new("rust").length(20).query_vector(vec![0.1, 0.2, 0.3]).search_mode(SearchMode::Hybrid { similarity_threshold: Some(0.7), ann_mode: AnnMode::All })).await;
+    ```
+- **`delete_documents_by_query`** takes a single `SearchRequest` struct** with `..Default::default()` and optional **chainable setters** instead of 8 positional parameters.
+  - Both library and REST API now also support the parameters `query_vector`, `enable_empty_query`, `search_mode`.
+
+  ```rust
+  //before
+  let query="test".into();
+  let offset=0;
+  let length=10;
+  let query_type=QueryType::Intersection;
+  let include_uncommitted=false;
+  let field_filter=Vec::new();
+  let facet_filter=Vec::new();
+  let result_sort=Vec::new();
+  index_arc.delete_documents_by_query(query, query_type, offset, length, include_uncommitted, field_filter, facet_filter, result_sort).await;
+
+  // with default
+  index.delete_documents_by_query(SearchRequest {query_string: "test", length: 10, ..Default::default()}).await;
+
+  // with setter
+  index.delete_documents_by_query(SearchRequest::new("test").length(10)).await;
+  ```
+
+- **`SchemaField::new` takes only the required arguments**: `SchemaField::new(field, field_type)`.
+  All other properties default to `false` (`boost` defaults to `1.0`) and are set via chained setters.
+  The previous 10-argument constructor is still available as `SchemaField::new_full` (deprecated).
+  Migration:
+  ```rust
+  // before
+  SchemaField::new("body".to_owned(), true, true, false, FieldType::Text, false, false, 1.0, false, false)
+
+  // after
+  SchemaField::new("body", FieldType::Text).store(true).index_lexical(true)
+  ```
+- `SchemaField::default()` now returns `boost: 1.0` (the derived `Default` returned `0.0`), consistent with the JSON/serde default.
+
+### Added
+- `SchemaField` setters: `store`, `index_lexical`, `index_vector`, `facet`, `longest`, `boost`, `dictionary_source`, `completion_source`.
+- JSON schema: `store` and `index_lexical` are now optional in `SchemaField` JSON and default to `false`, e.g. `{"field":"url","field_type":"Text"}`.
+- `IndexConfig::new(name)`: creates index metadata with sensible defaults, only the name is required.
+- `impl Default for IndexConfig`, so struct update syntax works: `IndexConfig { name: "x".into(), ..Default::default() }`.
+  - Defaults: `Bm25f`, `UnicodeAlphanumeric`, no stemmer, no stopwords, English frequent words, `NgramFF + NgramFFF`, `Snappy`, `Mmap`, no spelling correction, no query completion, no clustering, no inference, 11 segment bits.
+- `IndexConfig` setters: `id`, `lexical_similarity`, `tokenizer`, `stemmer`, `stop_words`, `frequent_words`, `ngram_indexing`, `document_compression`, `access_type`, `spelling_correction`, `query_completion`, `clustering`, `inference`, `segment_number_bits`.
+- `IndexConfig::ngram_indexing` accepts a list of `NgramSet` values and combines them, replacing manual `NgramSet::X as u8 | NgramSet::Y as u8` flag arithmetic.
+
+  ```rust
+  // before
+  let meta = IndexMetaObject {
+      id: 0,
+      name: "test_index".to_string(),
+      lexical_similarity: LexicalSimilarity::Bm25f,
+      tokenizer: TokenizerType::AsciiAlphabetic,
+      stemmer: StemmerType::None,
+      stop_words: StopwordType::None,
+      frequent_words: FrequentwordType::English,
+      ngram_indexing: NgramSet::NgramFF as u8,
+      document_compression: DocumentCompression::Snappy,
+      access_type: AccessType::Mmap,
+      spelling_correction: None,
+      query_completion: None,
+      clustering: Clustering::None,
+      inference: Inference::None,
+      segment_number_bits: 11,
+  };
+
+  // with defaults
+  let index_config = IndexConfig {
+      name: "test_index".to_string(),
+      lexical_similarity: LexicalSimilarity::Bm25f,
+      tokenizer: TokenizerType::AsciiAlphabetic,
+      ngram_indexing: NgramSet::NgramFF as u8,
+      ..Default::default()
+  };
+
+  // with setters
+  let index_config = IndexConfig::new("test_index")
+      .lexical_similarity(LexicalSimilarity::Bm25f)
+      .tokenizer(TokenizerType::AsciiAlphabetic)
+      .ngram_indexing([NgramSet::NgramFF]);
+  ```
+
+### Deprecated
+- `SchemaField::new_full` (the former 10-argument `new`): use `SchemaField::new` with setters instead.
+
+### Changed
+
+- The create_index parameter `meta: IndexMetaObject` has been renamed into `index_config: IndexConfig`.
+- CreateIndexRequest (REST) and IndexConfig (library) have been unified. A minimal CreateIndexRequest as parent for the REST route, with IndexConfig as CreateIndexRequest child (REST) or create_index parameter (library).
+- The ..Default::default() and setters of IndexConfig work now both for the REST and the library route.
+- Quickstart, README and examples use the new `SearchRequest`, `SchemaField` and `IndexMetaObject` API.
+
+### Improved
+
+- SeekStorm MCP server updated to full alignment with SeekStorm 5.0.0's enhanced delete_documents_by_query capabilities, enabling users to delete documents using vector embeddings in addition to lexical queries!
+- `model2vec-rs` dependency upgraded from 3.0.0 to 4.0.0. Encodes ~2.8 million docs per second (was 116k/s).
+
+### Fixed
+
+- Added seekstorm_client\README.md to the documentation tests
+- Enabled documentation tests in seekstorm_client\lib.rs by annotating the code snippets with ```rust ,no_run
+- The meta fields _id and _score are now always injected into returned Documents, even if no fields are set as stored in the schema.
+  But you can always disable documents altogether with `return_documents: None`.
+
+## [4.0.1] - 2026-10-31
+
+### Fixed
+
+- Fixed a panic that could occur when committing an empty term while the automatic creation of a spelling correction dictionary during indexing was activated (dictionary_source=true in schema).
+  - Fixed panic that occurred with a empty term in create_dictionary_entry().
+  - Fixed panic that occurred with a empty input string in lookup().
+  - Both problems were fixed in the symspell_complete_rs v0.0.5 upstream dependency.
+
+## [4.0.0] - 2026-10-31
+
+### Changed
+
+- Parameter segment_number_bits1 renamed to segment_number_bits and moved from create_index to IndexMetaObject.
+  - It is now persistent after index reload (via index.json).
+  - Backward compatibility: Existing indices (with segment_number_bits1=11) can still be loaded.
+  - The segment_number_bits value is clamped in create_index to a safe range (8..=12).
+  - The size of compressed_index_segment_block_buffer and segment HashMap capacity is set inverse proportional to segment_number_bits (fewer segments mean more keys per segment).
+
+## [3.4.5] - 2026-10-27
+
+### Fixed
+
+- Fixed a problem, where search did not return results from a hybrid index (lexical index + external vector index), with `search_mode=SearchMode::Lexical` and `query_vector=None`.
+
+### Changed
+
+- For consistency and latency, for result_type=TopK in vector search no facet_count() is invoked anymore.
+
+## [3.4.4] - 2026-10-26
+
+### Added
+
+- field_filter, facet_filter, query_facets are now also active in vector search.
+
+## [3.4.3] - 2026-10-24
+
+### Fixed
+
+- Fixed panic that occurred, if facet fields and facet filters, but no query facets existed.
+
+## [3.4.2] - 2026-10-23
+
+### Added
+
+- Integrated lexical search benchmark of SeekStorm over 5 million Wikipedia articles, with 903 search queries,
+  - of different query types (AND, OR, PHRASE)
+  - of different keyword numbers,
+  - of different result types (Count, TopkCount, Topk),
+  - measuring total result number, average latency, and percentile latencies.
+  - Start benchmark with `cargo bench --features gxhash`.
+  - ⚠️ Before running the benchmark, copy the [Wikipedia data](https://www.dropbox.com/s/wwnfnu441w1ec9p/wiki-articles.json.bz2) manually into the `benches/test_data` directory and decompress.
+  - Mainly intended for development regression tests when evaluating future search improvements.
+  - See [README.md](https://github.com/SeekStorm/SeekStorm?tab=readme-ov-file#embedded-benchmark) and the [benchmark](https://github.com/SeekStorm/SeekStorm/blob/main/seekstorm/benches/basic.rs) itself for details.
+
+### Changed
+
+- README.md revised.
+- search() result_count_total is now set to result_object.result_count for ResultType::Topk.
+
+## [3.4.1] - 2026-10-12
+
+### Changed
+
+- seekstorm_mcp_server SearchParams are now consistent with the seekstorm library search parameters.
+
+### Added
+
+- Added a MCP server startup message to stderr after the MCP stdio service initializes.
+  Command-line users get visible confirmation, while stdout remains reserved for MCP messages.
+
+## [3.4.0] - 2026-10-09
+
+### Added
+
+- Added `seekstorm_mcp_server`, a local MCP server that embeds the SeekStorm library and owns its index; it runs over stdio without a separate `seekstorm_server` process.
+  - Supports configurable schemas and index settings, document indexing/updating/deletion, retrieval and iteration, JSON/NDJSON ingestion, and PDF indexing.
+  - Supports lexical, vector, and hybrid search, including filters, facets, sorting, and highlighting.
+  - Added unit, stdio integration, and MCP contract tests.
+
+### Changed
+
+- utoipa upgraded from 5.5.0 to 6.0.0, now supporting OpenApi 3.2 and HTTP QUERY
+- get_iterator and query_index REST API endpoint now support also the HTTP QUERY verb, in addition to HTTP POST.
+- model2vec-rs upgraded from  2.1.0 to 3.0.0
+
+## [3.3.13] - 2026-09-12
+
+### Fixed
+
+- Fix union_scan_32 under-filling top-k heap below top_k. PR #86 by @qkun-zh
+- Fix union_scan_32 overflows past 32 query terms. PR #85 by @qkun-zh
+
+### Improved
+
+- Finish union_docid_3 subset recursion with a linear fallback at the cap.
+  Early fallback if all terms sparse, both upfront and Per-subtree, resulting in reduced average and tail latencies. PR #87 by @qkun-zh
+- Simplify union_count counting; drop seed sort. PR #84 by @qkun-zh
+
+## [3.3.12] - 2026-09-08
+
+### Improved
+
+- Cut temp allocs in Shard::index_posting via SmallVec. PR #83 by @qkun-zh
+- Write docstore pointer for empty docs (eliminate walk-back loop). PR #82 by @qkun-zh
+
+## [3.3.11] - 2026-09-08
+
+### Fixed
+
+- Fixed get_document panic on doc following doc(s) with no stored fields. Fix by @qkun-zh in #81
+- Fixed empty Topk results for all-frequent multi-term queries. Fix by @qkun-zh in #80
+- Fixed remaining request-handler panics (slice bounds, body read). Fix by @qkun-zh in #79
+- Fixed server abort on non-UTF8 request bodies. Fix by @qkun-zh in #78
+- Fixed range facet query panic on empty/uncovered ranges. Fix by @qkun-zh in #77
+
+### Changed
+
+- Removed unused seekstorm library dependencies.
+
+## [3.3.10] - 2026-09-05
+
+### Fixed
+
+- Fixed union_count cross-block union count jitter. Fix by @qkun-zh in #76
+- Fixed Bitmap AND/OR Count ignoring deleted documents. Fix by @qkun-zh in #75
+- Fixed realtime totals ignoring deleted documents. Fix by @qkun-zh in #74
+- Fixed Union Count ignoring deleted documents. Fix by @qkun-zh in #73
+- Fixed get_document panic on documents with no stored fields. Fix by @qkun-zh in #72
+- Fixed single-term Count ignoring deleted documents. Fix by @qkun-zh in #71
+
+## [3.3.9] - 2026-09-05
+
+### Fixed
+
+- Fixed delete_document and delete_documents that were silently dropping deletes of uncommitted documents. Fix by @qkun-zh in #70
+
+## [3.3.8] - 2026-09-03
+
+### Added
+
+- Added CORS support. Cross-Origin Resource Sharing (CORS) safely relaxes the same-origin policy, allowing a web page served from one domain to access resources (e.g. a REST API) hosted on a different domain.
+
+### Changed
+
+-  ResultSort base is now optional when deserializing from json, with default=FacetValue::None.
+
+### Fixed
+
+- Fixed search.rs so invalid facet range indices are skipped safely with filter_map.
+- An existing demo api key was not re-used for the server console command `ingest` when the -k was parameter not explicitly specified (although -k was documented as having a default),
+  leading to the re-creation of a duplicate API key, while the previous one with any existing index was neglected.
+
+## [3.3.7] - 2026-08-23
+
+### Fixed
+
+- Query facets fixed: the returned facet counts were the counts of all indexed documents instead of the counts within the documents matching the query and the facet filter.
+  Index facets were returned whenever the query terms of a shard were empty, which is also the case for a shard that contains none of the query terms of an intersection or phrase query.
+  As documents are distributed over the shards, every such shard contributed its index facets to the merged result.
+  Now index facets are only returned if no query is executed at all (empty query string and enable_empty_query=false).
+- Test suite fixed: `tests/test.rs` was orphaned by the workspace refactoring in v3.2.2 (the workspace root has no `[package]` since then, so the directory belonged to no crate) and was neither compiled nor executed by `cargo test`. Moved into the `seekstorm` package.
+- Fixes contributed by @debe in #69
+
+## [3.3.6] - 2026-08-21
+
+### Fixed
+
+- clear_index fixed: global index counts are reset to zero. Fixes issue #68.
+
+## [3.3.5] - 2026-08-12
+
+### Fixed
+
+- Fixed empty-query result_count_total included deleted documents. Fixes issue #66.
+- Fixed Memory leak: Shard.index_option Arc reference cycle — index never released after close(). Fixes issue #67.
+
+## [3.3.4] - 2026-08-08
+
+### Fixed
+
+- Fixed intermittent indexing of documents with missing vector fields when the index schema has both lexical fields and vector fields (Inference::External).  Fixes issue #65.
+- Fixed intermittent indexing of documents, that was broken since the new deterministic doc ID in v3.2.1.
+
+## [3.3.3] - 2026-08-03
+
+### Fixed
+
+- SeekStorm REST client (Rust): clear_index endpoint fixed.
+
+## [3.3.2] - 2026-07-29
+
+### Fixed
+
+- aarch64 gates for Hasher_32 fixed.
+
+### Changed
+
+- potion-code-16M updated to [potion-code-16M-v2 from MinishLab](https://huggingface.co/minishlab/potion-code-16M-v2) in Inference::Model2Vec.
+  - potion-code-16M-v2 is a fast static code embedding model optimized for code retrieval tasks.
+- `method.as_str() == "QUERY"` replaced with native `*method == Method::QUERY`.
+
+## [3.3.1] - 2026-07-28
+
+### Changed
+
+- Re-export all SeekStorm objects required for the seekstorm_client in seekstorm_client\src\lib.rs
+  This allows using the seekstorm_client crate without specifying seekstorm as additional dependency.
+- seekstorm_client\tests\test.rs and seekstorm_client\src\lib.rs (documentation comments) changed accordingly.
+
+## [3.3.0] - 2026-07-12
+
+### Added
+
+- Rust Client library/SDK for the SeekStorm server REST API
+
+- Added support for the new `HTTP QUERY` method ([RFC 10008](https://www.rfc-editor.org/info/rfc10008/)) as a more consistent alternative to `HTTP POST`,
+  when only information is requested from the server, but not added or modified on the server,
+  while we need a request body that the `HTTP GET` method neither officially supports nor forbids, e.g. for search queries.
+  Not yet supported in the REST API documentation, that is based on OpenAPI, which does support `HTTP QUERY` only in OpenAPI version 3.2.
+
+### Changed
+
+- Iterator REST API endpoint changed from "/api/v1/index/{}/doc_id" -> "/api/v1/index/{}/iterator"
+
+## [3.2.2] - 2026-06-21
+
+### Changed
+
+- Explicit activation of new `gxhash`-feature for high-performance hashing via `gxhash`, both for `x86_64` and `aarch64`. Enable the `gxhash`-feature:
+  1. If compiling for x86_64 AND explicitly targeted AES/SSE2: `#[cfg(all(target_arch = "x86_64", target_feature = "aes", target_feature = "sse2"))]` or
+  2. If compiling for ARM64 AND explicitly targeted AES/NEON`#[cfg(all(target_arch = "aarch64", target_feature = "aes", target_feature= "neon"))]`
+  3. Otherwise fallback to `ahash`.
+  4. The `gxhash`-feature is also propagated to the symspell_complete_rs dependency.
+  5. In addition to enabling the `gxhash`-feature you need a processor supporting aes and sse2 or neon and a .cargo/config.toml
+    [build]
+    rustflags = ["-C", "target-cpu=native"]
+    rustdocflags = ["-C", "target-cpu=native"]
+    or
+    [build]
+    rustflags = ["-C", "target-feature=+aes,+sse2"]
+    rustdocflags = ["-C", "target-cpu=+aes,+sse2"]
+- Refactored seekstorm and seekstorm_server into separate workspaces.
+- operation_id added to OpenAPI definition.
+
 ## [3.2.1] - 2026-06-05
 
 ### Fixed

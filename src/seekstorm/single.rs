@@ -11,7 +11,7 @@ use crate::{
         PostingListObjectQuery, SORT_FLAG, SPEEDUP_FLAG, Shard,
     },
     intersection::{BlockObject, bitpacking32_get_delta},
-    search::{FilterSparse, ResultType, SearchResult},
+    search::{FilterSparse, ResultType, SearchResultObject},
     utils::{read_u16, read_u64},
 };
 
@@ -23,12 +23,14 @@ use num_traits::FromPrimitive;
 #[allow(non_snake_case)]
 pub(crate) async fn single_docid<'a>(
     shard: &'a Shard,
+    non_unique_query_list: &mut [NonUniquePostingListObjectQuery<'a>],
     query_list: &mut Vec<PostingListObjectQuery<'a>>,
     not_query_list: &mut [PostingListObjectQuery<'a>],
+    phrase_query: bool,
     blo: &BlockObjectIndex,
     term_index: usize,
     result_count: &mut i32,
-    search_result: &mut SearchResult<'_>,
+    search_result: &mut SearchResultObject<'_>,
     top_k: usize,
     result_type: &ResultType,
     field_filter_set: &AHashSet<u16>,
@@ -38,6 +40,8 @@ pub(crate) async fn single_docid<'a>(
 
     let filtered = !not_query_list.is_empty()
         || !field_filter_set.is_empty()
+        || !shard.delete_hashset.is_empty()
+        || phrase_query
         || !search_result.topk_candidates.result_sort.is_empty()
         || (!search_result.query_facets.is_empty() || !facet_filter.is_empty())
             && result_type != &ResultType::Topk;
@@ -84,7 +88,7 @@ pub(crate) async fn single_docid<'a>(
         query_list_item_mut.compressed_doc_id_range =
             query_list_item_mut.rank_position_pointer_range as usize + posting_pointer_size_sum;
 
-        if shard.meta.access_type == AccessType::Mmap {
+        if shard.index_config.access_type == AccessType::Mmap {
             let segment = &shard.segments_index[query_list_item_mut.key0 as usize];
             query_list_item_mut.byte_array =
                 &shard.index_file_mmap[segment.byte_array_blocks_pointer[blo.block_id as usize].0
@@ -139,7 +143,7 @@ pub(crate) async fn single_docid<'a>(
 
     let query_list_item_mut = &mut query_list[term_index];
 
-    let byte_array = if shard.meta.access_type == AccessType::Mmap {
+    let byte_array = if shard.index_config.access_type == AccessType::Mmap {
         let segment = &shard.segments_index[query_list_item_mut.key0 as usize];
         &shard.index_file_mmap[segment.byte_array_blocks_pointer[blo.block_id as usize].0
             ..segment.byte_array_blocks_pointer[blo.block_id as usize].0
@@ -179,8 +183,10 @@ pub(crate) async fn single_docid<'a>(
                     result_type,
                     field_filter_set,
                     facet_filter,
+                    non_unique_query_list,
                     &plo,
                     not_query_list,
+                    phrase_query,
                     block_score,
                 );
             }
@@ -211,8 +217,10 @@ pub(crate) async fn single_docid<'a>(
                     result_type,
                     field_filter_set,
                     facet_filter,
+                    non_unique_query_list,
                     &plo,
                     not_query_list,
+                    phrase_query,
                     block_score,
                 );
             }
@@ -242,8 +250,10 @@ pub(crate) async fn single_docid<'a>(
                         result_type,
                         field_filter_set,
                         facet_filter,
+                        non_unique_query_list,
                         &plo,
                         not_query_list,
+                        phrase_query,
                         block_score,
                     );
 
@@ -276,8 +286,10 @@ pub(crate) async fn single_docid<'a>(
                         result_type,
                         field_filter_set,
                         facet_filter,
+                        non_unique_query_list,
                         &plo,
                         not_query_list,
+                        phrase_query,
                         block_score,
                     );
 
@@ -294,8 +306,9 @@ pub(crate) async fn single_blockid<'a>(
     non_unique_query_list: &mut [NonUniquePostingListObjectQuery<'a>],
     query_list: &mut Vec<PostingListObjectQuery<'a>>,
     not_query_list: &mut [PostingListObjectQuery<'a>],
+    phrase_query: bool,
     result_count_arc: &Arc<AtomicUsize>,
-    search_result: &mut SearchResult<'_>,
+    search_result: &mut SearchResultObject<'_>,
     top_k: usize,
     result_type: &ResultType,
     field_filter_set: &AHashSet<u16>,
@@ -306,6 +319,7 @@ pub(crate) async fn single_blockid<'a>(
     let filtered = !not_query_list.is_empty()
         || !field_filter_set.is_empty()
         || !index.delete_hashset.is_empty()
+        || phrase_query
         || !search_result.topk_candidates.result_sort.is_empty()
         || (!search_result.query_facets.is_empty() || !facet_filter.is_empty())
             && result_type != &ResultType::Topk;
@@ -353,8 +367,10 @@ pub(crate) async fn single_blockid<'a>(
             {
                 single_docid(
                     index,
+                    non_unique_query_list,
                     query_list,
                     not_query_list,
+                    phrase_query,
                     blo,
                     term_index,
                     &mut result_count_local,
@@ -389,8 +405,10 @@ pub(crate) async fn single_blockid<'a>(
 
             single_docid(
                 index,
+                non_unique_query_list,
                 query_list,
                 not_query_list,
+                phrase_query,
                 blo,
                 term_index,
                 &mut result_count_local,

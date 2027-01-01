@@ -1,441 +1,10 @@
+//! Test crate: tests need to run sequentially in the defined order (in alphabetical order of method name), not in parallel (see RUST_TEST_THREADS = "1" in .cargo/config.toml).
 //! Use: cargo test
 //! To show output use: cargo test -- --show-output
 
-use seekstorm::commit::Commit;
-use seekstorm::index::wait_for_pending_indexing;
-use seekstorm::index::{
-    AccessType, Close, Clustering, DeleteDocument, DocumentCompression, FileType, FrequentwordType,
-    IndexDocument, IndexDocuments, IndexMetaObject, LexicalSimilarity, NgramSet, StemmerType,
-    StopwordType, TokenizerType, create_index, open_index,
-};
-use seekstorm::iterator::GetIterator;
-use seekstorm::search::{
-    FacetValue, QueryRewriting, QueryType, ResultSort, ResultType, Search, SearchMode, SortOrder,
-};
-use seekstorm::vector::{Embedding, Inference, Model, Precision, Quantization};
-use seekstorm::vector_similarity::{AnnMode, VectorSimilarity};
+use seekstorm::prelude::*;
 use std::collections::HashSet;
 use std::{fs, path::Path};
-
-#[tokio::test]
-async fn test_reopen_allocates_docids_after_persisted_deletions() {
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let index_path = std::path::PathBuf::from(format!(
-        "/cache/tmp/seekstorm-reopen-docid-{}-{nonce}",
-        std::process::id()
-    ));
-    let schema: Vec<seekstorm::index::SchemaField> = serde_json::from_str(
-        r#"[{"field":"text","field_type":"Text","store":true,"index_lexical":true,"longest":true}]"#,
-    )
-    .unwrap();
-    let meta = IndexMetaObject {
-        id: 0,
-        name: "reopen-docid-regression".into(),
-        lexical_similarity: LexicalSimilarity::Bm25f,
-        tokenizer: TokenizerType::UnicodeAlphanumeric,
-        stemmer: StemmerType::None,
-        stop_words: StopwordType::None,
-        frequent_words: FrequentwordType::None,
-        ngram_indexing: NgramSet::SingleTerm as u8,
-        document_compression: DocumentCompression::None,
-        access_type: AccessType::Mmap,
-        spelling_correction: None,
-        query_completion: None,
-        clustering: Clustering::None,
-        inference: Inference::None,
-    };
-    let index = create_index(&index_path, meta, &schema, &Vec::new(), 11, true, Some(1))
-        .await
-        .unwrap();
-    let mut first = serde_json::Map::new();
-    first.insert(
-        "text".into(),
-        serde_json::Value::String("bronze falcon".into()),
-    );
-    index
-        .index_document(first.into_iter().collect(), FileType::None)
-        .await;
-    wait_for_pending_indexing(&index).await;
-    index.commit().await;
-    let before_delete = index
-        .get_iterator(None, 0, 10, false, true, vec!["text".into()])
-        .await;
-    assert_eq!(
-        before_delete
-            .results
-            .iter()
-            .map(|item| item.doc_id)
-            .collect::<Vec<_>>(),
-        vec![0]
-    );
-    index.delete_document(0).await;
-    index.commit().await;
-    let after_delete = index
-        .get_iterator(None, 0, 10, false, false, Vec::new())
-        .await;
-    assert!(after_delete.results.is_empty());
-    index.close().await;
-
-    let reopened = open_index(&index_path).await.unwrap();
-    assert_eq!(reopened.read().await.indexed_doc_count().await, 1);
-    assert_eq!(reopened.read().await.current_doc_count().await, 0);
-    assert_eq!(reopened.read().await.uncommitted_doc_count().await, 0);
-    let mut second = serde_json::Map::new();
-    second.insert(
-        "text".into(),
-        serde_json::Value::String("silver falcon memory".into()),
-    );
-    reopened
-        .index_document(second.into_iter().collect(), FileType::None)
-        .await;
-    wait_for_pending_indexing(&reopened).await;
-    assert_eq!(reopened.read().await.indexed_doc_count().await, 2);
-    assert_eq!(reopened.read().await.current_doc_count().await, 1);
-    assert_eq!(reopened.read().await.uncommitted_doc_count().await, 1);
-    let visible = reopened
-        .search(
-            "silver".into(),
-            None,
-            QueryType::Union,
-            SearchMode::Lexical,
-            false,
-            0,
-            10,
-            ResultType::TopkCount,
-            true,
-            vec!["text".into()],
-            vec![],
-            vec![],
-            vec![],
-            QueryRewriting::SearchOnly,
-        )
-        .await;
-    assert_eq!(
-        visible
-            .results
-            .iter()
-            .map(|result| result.doc_id)
-            .collect::<Vec<_>>(),
-        vec![1]
-    );
-    let hidden = reopened
-        .search(
-            "silver".into(),
-            None,
-            QueryType::Union,
-            SearchMode::Lexical,
-            false,
-            0,
-            10,
-            ResultType::TopkCount,
-            false,
-            vec!["text".into()],
-            vec![],
-            vec![],
-            vec![],
-            QueryRewriting::SearchOnly,
-        )
-        .await;
-    assert!(hidden.results.is_empty());
-    let deleted = reopened
-        .search(
-            "bronze".into(),
-            None,
-            QueryType::Union,
-            SearchMode::Lexical,
-            false,
-            0,
-            10,
-            ResultType::TopkCount,
-            true,
-            vec!["text".into()],
-            vec![],
-            vec![],
-            vec![],
-            QueryRewriting::SearchOnly,
-        )
-        .await;
-    assert!(deleted.results.is_empty());
-    reopened.commit().await;
-    assert_eq!(reopened.read().await.current_doc_count().await, 1);
-    assert_eq!(reopened.read().await.committed_doc_count().await, 2);
-    let after_add = reopened
-        .get_iterator(None, 0, 10, false, true, vec!["text".into()])
-        .await;
-    assert_eq!(
-        after_add
-            .results
-            .iter()
-            .map(|item| item.doc_id)
-            .collect::<Vec<_>>(),
-        vec![1]
-    );
-    assert_eq!(
-        after_add.results[0].doc.as_ref().unwrap()["text"],
-        "silver falcon memory"
-    );
-    reopened.close().await;
-
-    let reopened_again = open_index(&index_path).await.unwrap();
-    assert_eq!(reopened_again.read().await.indexed_doc_count().await, 2);
-    assert_eq!(reopened_again.read().await.current_doc_count().await, 1);
-    assert_eq!(reopened_again.read().await.committed_doc_count().await, 2);
-    let final_docs = reopened_again
-        .get_iterator(None, 0, 10, false, true, vec!["text".into()])
-        .await;
-    assert_eq!(
-        final_docs
-            .results
-            .iter()
-            .map(|item| item.doc_id)
-            .collect::<Vec<_>>(),
-        vec![1]
-    );
-    let found = reopened_again
-        .search(
-            "silver".into(),
-            None,
-            QueryType::Union,
-            SearchMode::Lexical,
-            false,
-            0,
-            10,
-            ResultType::TopkCount,
-            false,
-            vec!["text".into()],
-            vec![],
-            vec![],
-            vec![],
-            QueryRewriting::SearchOnly,
-        )
-        .await;
-    assert_eq!(
-        found
-            .results
-            .iter()
-            .map(|result| result.doc_id)
-            .collect::<Vec<_>>(),
-        vec![1]
-    );
-    reopened_again.close().await;
-}
-
-#[tokio::test]
-async fn test_reopen_docid_high_watermark_with_uneven_shards() {
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let index_path = std::path::PathBuf::from(format!(
-        "/cache/tmp/seekstorm-reopen-multishard-{}-{nonce}",
-        std::process::id()
-    ));
-    let schema: Vec<seekstorm::index::SchemaField> = serde_json::from_str(
-        r#"[{"field":"text","field_type":"Text","store":true,"index_lexical":true,"longest":true}]"#,
-    ).unwrap();
-    let meta = IndexMetaObject {
-        id: 0,
-        name: "reopen-multishard-docid-regression".into(),
-        lexical_similarity: LexicalSimilarity::Bm25f,
-        tokenizer: TokenizerType::UnicodeAlphanumeric,
-        stemmer: StemmerType::None,
-        stop_words: StopwordType::None,
-        frequent_words: FrequentwordType::None,
-        ngram_indexing: NgramSet::SingleTerm as u8,
-        document_compression: DocumentCompression::None,
-        access_type: AccessType::Mmap,
-        spelling_correction: None,
-        query_completion: None,
-        clustering: Clustering::None,
-        inference: Inference::None,
-    };
-    let index = create_index(&index_path, meta, &schema, &Vec::new(), 11, true, None)
-        .await
-        .unwrap();
-    for text in [
-        "amber alpha",
-        "birch beta",
-        "cobalt gamma",
-        "dune delta",
-        "ember epsilon",
-    ] {
-        let mut document = serde_json::Map::new();
-        document.insert("text".into(), serde_json::Value::String(text.into()));
-        index
-            .index_document(document.into_iter().collect(), FileType::None)
-            .await;
-    }
-    wait_for_pending_indexing(&index).await;
-    index.commit().await;
-    let original = index
-        .get_iterator(None, 0, 20, false, true, vec!["text".into()])
-        .await;
-    let original_ids = original
-        .results
-        .iter()
-        .map(|item| item.doc_id)
-        .collect::<Vec<_>>();
-    assert_eq!(original_ids, vec![0, 1, 2, 3, 4]);
-    index.delete_document(4).await;
-    index.commit().await;
-    assert!(
-        index
-            .get_iterator(None, 0, 20, false, false, Vec::new())
-            .await
-            .results
-            .iter()
-            .all(|item| item.doc_id != 4)
-    );
-    index.close().await;
-
-    let reopened = open_index(&index_path).await.unwrap();
-    assert_eq!(reopened.read().await.current_doc_count().await, 4);
-    let mut document = serde_json::Map::new();
-    document.insert(
-        "text".into(),
-        serde_json::Value::String("frost zeta".into()),
-    );
-    reopened
-        .index_document(document.into_iter().collect(), FileType::None)
-        .await;
-    wait_for_pending_indexing(&reopened).await;
-
-    assert_eq!(reopened.read().await.indexed_doc_count().await, 6);
-    assert_eq!(reopened.read().await.current_doc_count().await, 5);
-    let after_first_reopen = reopened
-        .get_iterator(None, 0, 20, false, true, vec!["text".into()])
-        .await;
-    let first_reopen_ids = after_first_reopen
-        .results
-        .iter()
-        .map(|item| item.doc_id)
-        .collect::<Vec<_>>();
-    assert_eq!(first_reopen_ids, vec![0, 1, 2, 3, 6]);
-    assert!(
-        after_first_reopen
-            .results
-            .iter()
-            .any(|item| item.doc_id == 6)
-    );
-    let zeta = reopened
-        .search(
-            "zeta".into(),
-            None,
-            QueryType::Union,
-            SearchMode::Lexical,
-            false,
-            0,
-            10,
-            ResultType::TopkCount,
-            true,
-            vec!["text".into()],
-            vec![],
-            vec![],
-            vec![],
-            QueryRewriting::SearchOnly,
-        )
-        .await;
-    assert_eq!(
-        zeta.results
-            .iter()
-            .map(|result| result.doc_id)
-            .collect::<Vec<_>>(),
-        vec![6]
-    );
-    let deleted = reopened
-        .search(
-            "epsilon".into(),
-            None,
-            QueryType::Union,
-            SearchMode::Lexical,
-            false,
-            0,
-            10,
-            ResultType::TopkCount,
-            true,
-            vec!["text".into()],
-            vec![],
-            vec![],
-            vec![],
-            QueryRewriting::SearchOnly,
-        )
-        .await;
-    assert!(deleted.results.is_empty());
-    reopened.commit().await;
-    reopened.close().await;
-
-    let reopened_again = open_index(&index_path).await.unwrap();
-    let mut final_document = serde_json::Map::new();
-    final_document.insert(
-        "text".into(),
-        serde_json::Value::String("glacier eta".into()),
-    );
-    reopened_again
-        .index_document(final_document.into_iter().collect(), FileType::None)
-        .await;
-    wait_for_pending_indexing(&reopened_again).await;
-
-    assert_eq!(reopened_again.read().await.current_doc_count().await, 6);
-    let final_docs = reopened_again
-        .get_iterator(None, 0, 20, true, true, vec!["text".into()])
-        .await;
-    let final_ids = final_docs
-        .results
-        .iter()
-        .map(|item| item.doc_id)
-        .collect::<Vec<_>>();
-    assert_eq!(final_ids, vec![0, 1, 2, 3, 4, 6, 8]);
-    let eta = reopened_again
-        .search(
-            "eta".into(),
-            None,
-            QueryType::Union,
-            SearchMode::Lexical,
-            false,
-            0,
-            10,
-            ResultType::TopkCount,
-            true,
-            vec!["text".into()],
-            vec![],
-            vec![],
-            vec![],
-            QueryRewriting::SearchOnly,
-        )
-        .await;
-    assert_eq!(
-        eta.results
-            .iter()
-            .map(|result| result.doc_id)
-            .collect::<Vec<_>>(),
-        vec![8]
-    );
-    reopened_again.commit().await;
-    reopened_again.close().await;
-
-    let final_reopen = open_index(&index_path).await.unwrap();
-    assert_eq!(final_reopen.read().await.indexed_doc_count().await, 7);
-    assert_eq!(final_reopen.read().await.current_doc_count().await, 6);
-    let persisted = final_reopen
-        .get_iterator(None, 0, 20, false, true, vec!["text".into()])
-        .await;
-    assert_eq!(
-        persisted
-            .results
-            .iter()
-            .map(|item| item.doc_id)
-            .collect::<Vec<_>>(),
-        vec![0, 1, 2, 3, 6, 8]
-    );
-    final_reopen.close().await;
-}
 
 #[tokio::test]
 /// create_index test
@@ -449,42 +18,23 @@ async fn test_01_create_index() {
     {"field":"url","field_type":"Text","store":false,"index_lexical":false}]"#;
     let schema = serde_json::from_str(schema_json).unwrap();
 
-    let meta = IndexMetaObject {
-        id: 0,
+    let index_config = IndexConfig {
         name: "test_index".into(),
         lexical_similarity: LexicalSimilarity::Bm25f,
         tokenizer: TokenizerType::UnicodeAlphanumeric,
-        stemmer: StemmerType::None,
-        stop_words: StopwordType::None,
         frequent_words: FrequentwordType::English,
         ngram_indexing: NgramSet::NgramFF as u8 | NgramSet::NgramFFF as u8,
-        document_compression: DocumentCompression::Snappy,
-        access_type: AccessType::Mmap,
-        spelling_correction: None,
-        query_completion: None,
-        clustering: Clustering::None,
-        inference: Inference::None,
+        ..Default::default()
     };
 
-    let segment_number_bits1 = 11;
-    let index_arc = create_index(
-        index_path,
-        meta,
-        &schema,
-        &Vec::new(),
-        segment_number_bits1,
-        false,
-        None,
-    )
-    .await
-    .unwrap();
+    let index_arc = create_index(index_path, index_config, &schema, &[])
+        .await
+        .unwrap();
     let index = index_arc.read().await;
 
-    let result = index.meta.id;
+    let result = index.index_config.id;
     assert_eq!(result, 0);
     index_arc.close().await;
-
-    //println!("test1 {} µs", start_time.elapsed().as_micros());
 }
 
 #[tokio::test]
@@ -571,62 +121,45 @@ async fn test_04_query_index() {
 
     let query = "+body2 +test".into();
     let result_object = index_arc
-        .search(
-            query,
-            None,
-            QueryType::Intersection,
-            SearchMode::Lexical,
-            false,
-            0,
-            10,
-            ResultType::TopkCount,
-            false,
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            QueryRewriting::SearchOnly,
-        )
+        .search(SearchRequest {
+            query_string: query,
+            query_type_default: QueryType::Intersection,
+            length: 10,
+            result_type: ResultType::TopkCount,
+            ..Default::default()
+        })
         .await;
 
     let result = result_object.results.len();
     assert_eq!(result, 1);
 
-    let result = result_object.result_count;
+    let result = result_object.count;
     assert_eq!(result, 1);
 
-    let result = result_object.result_count_total;
+    let result = result_object.count_total;
     assert_eq!(result, 1);
 
     //
 
     let query = "test".into();
     let result_object = index_arc
-        .search(
-            query,
-            None,
-            QueryType::Union,
-            SearchMode::Lexical,
-            false,
-            0,
-            10,
-            ResultType::Count,
-            false,
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            QueryRewriting::SearchOnly,
-        )
+        .search(SearchRequest {
+            query_string: query,
+            query_type_default: QueryType::Union,
+            length: 10,
+            result_type: ResultType::Count,
+            return_documents: None,
+            ..Default::default()
+        })
         .await;
 
     let result = result_object.results.len();
     assert_eq!(result, 0);
 
-    let result = result_object.result_count;
+    let result = result_object.count;
     assert_eq!(result, 0);
 
-    let result = result_object.result_count_total;
+    let result = result_object.count_total;
     assert_eq!(result, 2);
 
     index_arc.close().await;
@@ -645,22 +178,14 @@ async fn test_05_empty_query() {
     // default (descending)
 
     let result_object = index_arc
-        .search(
-            "".into(),
-            None,
-            QueryType::Intersection,
-            SearchMode::Lexical,
-            true,
-            0,
-            10,
-            ResultType::TopkCount,
-            false,
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            QueryRewriting::SearchOnly,
-        )
+        .search(SearchRequest {
+            query_string: "".into(),
+            query_type_default: QueryType::Intersection,
+            enable_empty_query: true,
+            length: 10,
+            result_type: ResultType::TopkCount,
+            ..Default::default()
+        })
         .await;
 
     let result = result_object.results.first().unwrap().doc_id;
@@ -669,10 +194,10 @@ async fn test_05_empty_query() {
     let result = result_object.results.len();
     assert_eq!(result, 4);
 
-    let result = result_object.result_count;
+    let result = result_object.count;
     assert_eq!(result, 4);
 
-    let result = result_object.result_count_total;
+    let result = result_object.count_total;
     assert_eq!(result, 4);
 
     // descending
@@ -684,22 +209,15 @@ async fn test_05_empty_query() {
     }];
 
     let result_object = index_arc
-        .search(
-            "".into(),
-            None,
-            QueryType::Union,
-            SearchMode::Lexical,
-            true,
-            0,
-            10,
-            ResultType::TopkCount,
-            false,
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
+        .search(SearchRequest {
+            query_string: "".into(),
+            query_type_default: QueryType::Union,
+            enable_empty_query: true,
+            length: 10,
+            result_type: ResultType::TopkCount,
             result_sort,
-            QueryRewriting::SearchOnly,
-        )
+            ..Default::default()
+        })
         .await;
 
     let result = result_object.results.first().unwrap().doc_id;
@@ -708,10 +226,10 @@ async fn test_05_empty_query() {
     let result = result_object.results.len();
     assert_eq!(result, 4);
 
-    let result = result_object.result_count;
+    let result = result_object.count;
     assert_eq!(result, 4);
 
-    let result = result_object.result_count_total;
+    let result = result_object.count_total;
     assert_eq!(result, 4);
 
     // ascending
@@ -723,22 +241,15 @@ async fn test_05_empty_query() {
     }];
 
     let result_object = index_arc
-        .search(
-            "".into(),
-            None,
-            QueryType::Union,
-            SearchMode::Lexical,
-            true,
-            0,
-            10,
-            ResultType::TopkCount,
-            false,
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
+        .search(SearchRequest {
+            query_string: "".into(),
+            query_type_default: QueryType::Union,
+            enable_empty_query: true,
+            length: 10,
+            result_type: ResultType::TopkCount,
             result_sort,
-            QueryRewriting::SearchOnly,
-        )
+            ..Default::default()
+        })
         .await;
 
     let result = result_object.results.first().unwrap().doc_id;
@@ -747,10 +258,10 @@ async fn test_05_empty_query() {
     let result = result_object.results.len();
     assert_eq!(result, 4);
 
-    let result = result_object.result_count;
+    let result = result_object.count;
     assert_eq!(result, 4);
 
-    let result = result_object.result_count_total;
+    let result = result_object.count_total;
     assert_eq!(result, 4);
 
     index_arc.close().await;
@@ -783,34 +294,20 @@ async fn test_06_clear_index() {
 
     let result = index_arc.read().await.indexed_doc_count().await;
     assert_eq!(result, 1);
-    println!("indexed_doc_count: {}", result);
 
     // query index
     let query = "body1".into();
     let result_object = index_arc
-        .search(
-            query,
-            None,
-            QueryType::Union,
-            SearchMode::Lexical,
-            false,
-            0,
-            10,
-            ResultType::TopkCount,
-            false,
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            QueryRewriting::SearchOnly,
-        )
+        .search(SearchRequest {
+            query_string: query,
+            query_type_default: QueryType::Union,
+            length: 10,
+            result_type: ResultType::TopkCount,
+            ..Default::default()
+        })
         .await;
 
-    for r in result_object.results.iter() {
-        println!("result doc_id: {}", r.doc_id);
-    }
-
-    let result = result_object.result_count_total;
+    let result = result_object.count_total;
     assert_eq!(result, 1);
 
     index_arc.close().await;
@@ -862,25 +359,16 @@ async fn test_08_delete_document() {
     // query index before delete
     let query = "body1".into();
     let result_object = index_arc
-        .search(
-            query,
-            None,
-            QueryType::Union,
-            SearchMode::Lexical,
-            false,
-            0,
-            10,
-            ResultType::TopkCount,
-            false,
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            QueryRewriting::SearchOnly,
-        )
+        .search(SearchRequest {
+            query_string: query,
+            query_type_default: QueryType::Union,
+            length: 10,
+            result_type: ResultType::TopkCount,
+            ..Default::default()
+        })
         .await;
 
-    let result = result_object.result_count_total;
+    let result = result_object.count_total;
     assert_eq!(result, 1);
 
     // delete document
@@ -891,25 +379,16 @@ async fn test_08_delete_document() {
     // query index after delete
     let query = "body1".into();
     let result_object = index_arc
-        .search(
-            query,
-            None,
-            QueryType::Union,
-            SearchMode::Lexical,
-            false,
-            0,
-            10,
-            ResultType::TopkCount,
-            false,
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            QueryRewriting::SearchOnly,
-        )
+        .search(SearchRequest {
+            query_string: query,
+            query_type_default: QueryType::Union,
+            length: 10,
+            result_type: ResultType::TopkCount,
+            ..Default::default()
+        })
         .await;
 
-    let result = result_object.result_count_total;
+    let result = result_object.count_total;
     assert_eq!(result, 0);
 
     let result = index_arc.read().await.current_doc_count().await;
@@ -930,42 +409,27 @@ async fn test_09_create_index_vector_internal() {
     {"field":"url","field_type":"Text","store":false,"index_lexical":false,"index_vector":false}]"#;
     let schema = serde_json::from_str(schema_json).unwrap();
 
-    let meta = IndexMetaObject {
-        id: 0,
+    let index_config = IndexConfig {
         name: "test_index".into(),
         lexical_similarity: LexicalSimilarity::Bm25f,
         tokenizer: TokenizerType::UnicodeAlphanumeric,
-        stemmer: StemmerType::None,
-        stop_words: StopwordType::None,
         frequent_words: FrequentwordType::English,
         ngram_indexing: NgramSet::SingleTerm as u8,
-        document_compression: DocumentCompression::Snappy,
-        access_type: AccessType::Mmap,
-        spelling_correction: None,
-        query_completion: None,
         clustering: Clustering::None,
         inference: Inference::Model2Vec {
             model: Model::PotionBase2M,
             chunk_size: 1000,
             quantization: Quantization::ScalarQuantizationI8,
         },
+        ..Default::default()
     };
 
-    let segment_number_bits1 = 11;
-    let index_arc = create_index(
-        index_path,
-        meta,
-        &schema,
-        &Vec::new(),
-        segment_number_bits1,
-        false,
-        None,
-    )
-    .await
-    .unwrap();
+    let index_arc = create_index(index_path, index_config, &schema, &[])
+        .await
+        .unwrap();
     let index = index_arc.read().await;
 
-    let result = index.meta.id;
+    let result = index.index_config.id;
     assert_eq!(result, 0);
     index_arc.close().await;
 }
@@ -1006,34 +470,26 @@ async fn test_11_query_index_vector_internal() {
 
     let query = "rosy panther".into();
     let result_object = index_arc
-        .search(
-            query,
-            None,
-            QueryType::Union,
-            SearchMode::Vector {
+        .search(SearchRequest {
+            query_string: query,
+            query_type_default: QueryType::Union,
+            length: 10,
+            result_type: ResultType::TopkCount,
+            search_mode: SearchMode::Vector {
                 similarity_threshold: Some(0.7),
                 ann_mode: AnnMode::All,
             },
-            false,
-            0,
-            10,
-            ResultType::TopkCount,
-            false,
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            QueryRewriting::SearchOnly,
-        )
+            ..Default::default()
+        })
         .await;
 
     let result = result_object.results.len();
     assert_eq!(result, 1);
 
-    let result = result_object.result_count;
+    let result = result_object.count;
     assert_eq!(result, 1);
 
-    let result = result_object.result_count_total;
+    let result = result_object.count_total;
     assert_eq!(result, 1);
 }
 
@@ -1050,19 +506,8 @@ async fn test_12_create_index_vector_external() {
     {"field":"index","field_type":"Text","store":true,"index_lexical":false,"index_vector":false}]"#;
     let schema = serde_json::from_str(schema_json).unwrap();
 
-    let meta = IndexMetaObject {
-        id: 0,
+    let index_config = IndexConfig {
         name: "test_index".into(),
-        lexical_similarity: LexicalSimilarity::Bm25f,
-        tokenizer: TokenizerType::UnicodeAlphanumeric,
-        stemmer: StemmerType::None,
-        stop_words: StopwordType::None,
-        frequent_words: FrequentwordType::English,
-        ngram_indexing: NgramSet::SingleTerm as u8,
-        document_compression: DocumentCompression::Snappy,
-        access_type: AccessType::Mmap,
-        spelling_correction: None,
-        query_completion: None,
         clustering: Clustering::None,
         inference: Inference::External {
             dimensions: 128,
@@ -1070,27 +515,18 @@ async fn test_12_create_index_vector_external() {
             quantization: Quantization::None,
             similarity: VectorSimilarity::Euclidean,
         },
+        ..Default::default()
     };
 
-    let segment_number_bits1 = 11;
-    let index_arc = create_index(
-        index_path,
-        meta,
-        &schema,
-        &Vec::new(),
-        segment_number_bits1,
-        false,
-        Some(2),
-    )
-    .await
-    .unwrap();
+    let index_arc = create_index(index_path, index_config, &schema, &[])
+        .force_shard_number(2)
+        .await
+        .unwrap();
     let index = index_arc.read().await;
 
-    let result = index.meta.id;
+    let result = index.index_config.id;
     assert_eq!(result, 0);
     index_arc.close().await;
-
-    //println!("test1 {} µs", start_time.elapsed().as_micros());
 }
 
 #[tokio::test]
@@ -1127,7 +563,7 @@ async fn test_14_query_index_vector_external() {
     let result = index_arc.read().await.indexed_doc_count().await;
     assert_eq!(result, 3);
 
-    let query = String::new();
+    let query = "";
     let query_vector = vec![
         0.001, 0.002, 0.003, 0.004, 0.005, 0.006, 0.007, 0.008, 0.009, 0.010, 0.011, 0.012, 0.013,
         0.014, 0.015, 0.016, 0.017, 0.018, 0.019, 0.020, 0.021, 0.022, 0.023, 0.024, 0.025, 0.026,
@@ -1140,35 +576,144 @@ async fn test_14_query_index_vector_external() {
         0.105, 0.106, 0.107, 0.108, 0.109, 0.110, 0.111, 0.112, 0.113, 0.114, 0.115, 0.116, 0.117,
         0.118, 0.119, 0.120, 0.121, 0.122, 0.123, 0.124, 0.125, 0.126, 0.127, 0.128,
     ];
-    let query_embedding = Embedding::F32(query_vector);
+    //let query_embedding = Embedding::F32(query_vector);
     let result_object = index_arc
-        .search(
-            query,
-            Some(query_embedding),
-            QueryType::Union,
-            SearchMode::Vector {
+        .search(SearchRequest {
+            query_string: query,
+            query_vector: Some(QueryVector::VecF32(query_vector)),
+            query_type_default: QueryType::Union,
+            length: 10,
+            result_type: ResultType::TopkCount,
+            search_mode: SearchMode::Vector {
                 similarity_threshold: None,
                 ann_mode: AnnMode::All,
             },
-            false,
-            0,
-            10,
-            ResultType::TopkCount,
-            false,
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            QueryRewriting::SearchOnly,
-        )
+            ..Default::default()
+        })
         .await;
 
     let result = result_object.results.len();
     assert_eq!(result, 3);
 
-    let result = result_object.result_count;
+    let result = result_object.count;
     assert_eq!(result, 3);
 
-    let result = result_object.result_count_total;
+    let result = result_object.count_total;
     assert_eq!(result, 3);
+}
+
+#[tokio::test]
+/// query facets are scoped to the query and to the facet filter, also across shards
+async fn test_15_facet_scope() {
+    let index_path = Path::new("tests/index_facet_test/");
+    let _ = fs::remove_dir_all(index_path);
+
+    let schema_json = r#"
+    [{"field":"id","field_type":"String32","store":true,"index_lexical":false},
+    {"field":"text","field_type":"Text","store":true,"index_lexical":true,"longest":true},
+    {"field":"kind","field_type":"String16","store":true,"index_lexical":false,"facet":true}]"#;
+    let schema = serde_json::from_str(schema_json).unwrap();
+
+    let index_config = IndexConfig {
+        id: 1,
+        name: "test_facet_index".into(),
+        lexical_similarity: LexicalSimilarity::Bm25f,
+        tokenizer: TokenizerType::UnicodeAlphanumeric,
+        frequent_words: FrequentwordType::None,
+        ngram_indexing: NgramSet::SingleTerm as u8,
+        ..Default::default()
+    };
+
+    // 3 shards: the 3 documents are distributed round-robin, one document per shard
+    let index_arc = create_index(index_path, index_config, &schema, &[])
+        .force_shard_number(3)
+        .await
+        .unwrap();
+
+    let documents_json = r#"
+    [{"id":"a","text":"alpha only","kind":"invoice"},
+    {"id":"b","text":"alpha and bravo","kind":"invoice"},
+    {"id":"c","text":"charlie only","kind":"minutes"}]"#;
+    let documents_vec = serde_json::from_str(documents_json).unwrap();
+    index_arc.index_documents(documents_vec).await;
+    index_arc.commit().await;
+
+    let result = index_arc.read().await.indexed_doc_count().await;
+    assert_eq!(result, 3);
+
+    // returns the total number of results and the facet counts of the "kind" facet field
+    async fn kind_facets(
+        index_arc: &IndexArc,
+        query: &str,
+        enable_empty_query: bool,
+        facet_filter: Vec<FacetFilter>,
+    ) -> (usize, Vec<(String, usize)>) {
+        let result_object = index_arc
+            .search(SearchRequest {
+                query_string: query.into(),
+                query_type_default: QueryType::Intersection,
+                length: 10,
+                enable_empty_query,
+                result_type: ResultType::TopkCount,
+                query_facets: vec![QueryFacet::String16 {
+                    field: "kind".into(),
+                    prefix: "".into(),
+                    length: 10,
+                }],
+                facet_filter,
+                ..Default::default()
+            })
+            .await;
+
+        let mut facets = result_object
+            .facets
+            .get("kind")
+            .cloned()
+            .unwrap_or_default();
+        facets.sort();
+        (result_object.count_total, facets)
+    }
+
+    // query matching 2 documents in 2 shards, both documents with the same facet value
+    let (count, facets) = kind_facets(&index_arc, "alpha", false, Vec::new()).await;
+    assert_eq!(count, 2);
+    assert_eq!(facets, vec![("invoice".to_string(), 2)]);
+
+    // query matching a single document in a single shard
+    let (count, facets) = kind_facets(&index_arc, "charlie", false, Vec::new()).await;
+    assert_eq!(count, 1);
+    assert_eq!(facets, vec![("minutes".to_string(), 1)]);
+
+    // query matching no document: no facet counts, in none of the shards
+    let (count, facets) = kind_facets(&index_arc, "zulu", false, Vec::new()).await;
+    assert_eq!(count, 0);
+    assert!(facets.is_empty());
+
+    // empty query with enable_empty_query: query facets over all documents
+    let (count, facets) = kind_facets(&index_arc, "", true, Vec::new()).await;
+    assert_eq!(count, 3);
+    assert_eq!(
+        facets,
+        vec![("invoice".to_string(), 2), ("minutes".to_string(), 1)]
+    );
+
+    // the facet filter narrows both the search results and the facet counts
+    let facet_filter = vec![FacetFilter::String16 {
+        field: "kind".into(),
+        filter: vec!["invoice".into()],
+    }];
+    let (count, facets) = kind_facets(&index_arc, "", true, facet_filter).await;
+    assert_eq!(count, 2);
+    assert_eq!(facets, vec![("invoice".to_string(), 2)]);
+
+    // empty query without enable_empty_query: no query is executed, index facets are returned
+    let (count, facets) = kind_facets(&index_arc, "", false, Vec::new()).await;
+    assert_eq!(count, 0);
+    assert_eq!(
+        facets,
+        vec![("invoice".to_string(), 2), ("minutes".to_string(), 1)]
+    );
+
+    index_arc.close().await;
+    let _ = fs::remove_dir_all(index_path);
 }

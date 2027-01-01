@@ -1,9 +1,15 @@
+use crate::add_result::{facet_count, is_facet_filter};
+use crate::min_heap::MinHeap;
+use crate::search::{
+    FacetFilter, QueryFacet, ResultSortIndex, ResultType, SearchResultObject, get_query_facets,
+    set_facet_filter_sparse, set_query_facets,
+};
 use crate::vector_similarity::VectorSimilarity;
 use crate::{
     clustering::{ClusterHeader, Medoid, ParentMedoid},
     index::{Clustering, Document, FieldType, IS_SYSTEM_LE, IndexArc, Shard, ShardArc},
     min_heap,
-    search::ResultObject,
+    search::SearchResult,
     utils::decode_bytes_from_base64_string,
     vector_similarity::{
         AnnMode, QuantizedVector, QuerySimd, normalize_f32, normalize_f32_simd, quantize_f32_to_i8,
@@ -14,7 +20,7 @@ use crate::{
 use ahash::AHashSet;
 use bytemuck::{Pod, Zeroable, bytes_of, cast_slice, from_bytes, try_cast_slice};
 use chunk::chunk;
-use memmap2::{Mmap, MmapOptions};
+use memmap2::Mmap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -51,7 +57,7 @@ impl fmt::Display for Precision {
 }
 
 /// Embedding with different vector precisions
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub enum Embedding {
     /// 32-bit floating point vector embedding
     F32(Vec<f32>),
@@ -262,16 +268,22 @@ impl fmt::Display for Quantization {
 /// Predefined model type for embeddings.
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize, ToSchema)]
 pub enum Model {
-    /// nomic-ai/CodeRankEmbed, 16M parameters, 256 dimensions, English only, code retrieval.
-    PotionCode16M,
+    /// minishlab/blink-code-16M: 256 dimensions, 16M parameters, English only, code retrieval.
+    BlinkCode16M,
+    /// nomic-ai/CodeRankEmbed, 256 dimensions, 16M parameters,  English only, code retrieval.
+    PotionCode16MV2,
     /// bge-base-en-v1.5: 512 dimensions, 32.3M parameters, English only, general purpose
     PotionBase32M,
     /// bge-base-multilingual-v1.5: 256 dimensions, 128M parameters, multilingual, general purpose
     PotionMultilingual128M,
+    /// blink-multilingual-64M: 256 dimensions, 64M parameters, multilingual, general purpose
+    BlinkMultilingual64M,
     /// bge-retrieval-en-v1.5: 512 dimensions, 32.3M parameters, English only, retrieval
     PotionRetrieval32M,
     /// bge-base-en-v1.5: 256 dimensions, 7.5M parameters, English only, general purpose
     PotionBase8M,
+    /// minishlab/blink-8M: 256 dimensions, 8M parameters, English only, general purpose
+    Blink8M,
     /// bge-base-en-v1.5: 128 dimensions, 3.7M parameters, English only, general purpose
     PotionBase4M,
     /// bge-base-en-v1.5: 64 dimensions, 1.8M parameters, English only, general purpose
@@ -527,7 +539,11 @@ impl Shard {
                 doc_id: self.chunks_meta[i].0,
                 field_id: self.chunks_meta[i].1,
                 chunk_id: self.chunks_meta[i].2,
-                scale: 0.0,
+                scale: if self.quantization == Quantization::None {
+                    0.0
+                } else {
+                    1.0
+                },
                 norm: 0.0,
                 zero_point: 0,
                 sum_q: 0,
@@ -588,7 +604,7 @@ impl Shard {
                             self.vector_dimensions_original,
                         ) {
                             if self.vector_similarity == VectorSimilarity::Cosine
-                                && matches!(self.meta.inference, Inference::External { .. })
+                                && matches!(self.index_config.inference, Inference::External { .. })
                                 && let Embedding::F32(ref mut fvecs) = embedding
                             {
                                 if self.is_simd {
@@ -623,7 +639,6 @@ impl Shard {
                                         embedding = quantize_f32_to_i8(fvecs);
                                         (1.0, 0.0, 0, 0)
                                     }
-
                                     (
                                         VectorSimilarity::Dot,
                                         Quantization::ScalarQuantizationI8,
@@ -781,7 +796,7 @@ impl Shard {
                             )
                         {
                             if self.vector_similarity == VectorSimilarity::Cosine
-                                && matches!(self.meta.inference, Inference::External { .. })
+                                && matches!(self.index_config.inference, Inference::External { .. })
                                 && let Embedding::F32(ref mut fvecs) = embedding
                             {
                                 if self.is_simd {
@@ -1039,23 +1054,6 @@ impl Shard {
                 }
             }
 
-            self.vector_file_mmap = unsafe {
-                MmapOptions::new()
-                    .len(0)
-                    .map(&self.vector_file)
-                    .expect("Unable to create Mmap")
-            };
-
-            if let Err(e) = self
-                .vector_file
-                .set_len(self.last_level_vector_file_start_pos)
-            {
-                println!(
-                    "Unable to vector_file.set_len in commit_vector_shard {} {} {:?}",
-                    self.index_path_string, self.indexed_doc_count, e
-                )
-            };
-
             let _ = self
                 .vector_file
                 .seek(SeekFrom::Start(self.last_level_vector_file_start_pos));
@@ -1063,17 +1061,13 @@ impl Shard {
             self.last_level_vector_file_start_pos = self.vector_file.stream_position().unwrap();
         }
 
-        if self.chunks_string.is_empty() && self.block_vector_buffer.is_empty() {
-            return;
-        }
-
         if !self.chunks_string.is_empty() {
             self.embed_vector_shard(root_index).await;
         }
 
-        let enable_clustering = if let Clustering::Fixed(size) = self.meta.clustering {
+        let enable_clustering = if let Clustering::Fixed(size) = self.index_config.clustering {
             size > 1 && self.block_vector_buffer.len() >= 100
-        } else if let Clustering::None = self.meta.clustering {
+        } else if let Clustering::None = self.index_config.clustering {
             false
         } else {
             self.block_vector_buffer.len() >= 100
@@ -1126,23 +1120,8 @@ impl Shard {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-#[allow(async_fn_in_trait)]
-pub(crate) trait SearchVectorShard {
-    async fn search_vector_shard(
-        &self,
-        root_index: &IndexArc,
-        query_vector: Option<(Embedding, f32, f32, i16, i32)>,
-        length: usize,
-        include_uncommitted: bool,
-        similarity_threshold: Option<f32>,
-        cluster_search: AnnMode,
-        field_filter: Vec<String>,
-    ) -> ResultObject;
-}
-
 /// Defines the source of search results, which can be lexical, vector-based, or a hybrid of both.
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, Default)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, Default, ToSchema)]
 pub enum ResultSource {
     /// Results obtained from traditional lexical search methods, such as BM25.
     #[default]
@@ -1219,31 +1198,58 @@ impl Shard {
                     level_id as u32,
                     0.0,
                     similarity,
-                    self.meta.id,
+                    self.index_config.id,
                 );
             }
         }
     }
 }
-impl SearchVectorShard for ShardArc {
-    async fn search_vector_shard(
+/// Embeds the pending (uncommitted) text chunks of the shard, so that they are searchable by vector.
+/// Takes the shard write lock, so it must be called before (and never while) the caller holds a read lock of the shard.
+pub(crate) async fn embed_uncommitted_vectors(shard: &ShardArc, root_index: &IndexArc) {
+    if !shard.read().await.chunks_string.is_empty() {
+        shard.write().await.embed_vector_shard(root_index).await;
+    }
+}
+
+impl Shard {
+    /// Vector search within one shard that is already read-locked by the caller
+    /// (and whose uncommitted chunks were embedded already, see [`embed_uncommitted_vectors`]).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn search_vector_shard_locked(
         &self,
-        root_index: &IndexArc,
+        query_string: String,
         query_vector: Option<(Embedding, f32, f32, i16, i32)>,
         length: usize,
+        result_type: ResultType,
         include_uncommitted: bool,
         similarity_threshold: Option<f32>,
         ann_mode: AnnMode,
         field_filter: Vec<String>,
-    ) -> ResultObject {
-        let mut result_object: ResultObject = Default::default();
-
-        if include_uncommitted && !self.read().await.chunks_string.is_empty() {
-            self.write().await.embed_vector_shard(root_index).await;
-        }
-
-        let shard_ref = self.read().await;
+        query_facets: Vec<QueryFacet>,
+        facet_filter: Vec<FacetFilter>,
+    ) -> SearchResult {
+        let shard_ref = self;
+        let mut result_object: SearchResult = Default::default();
         let mut observed_cluster_count = 0;
+
+        let enable_empty_query = false;
+        let facet_cap = u32::MAX;
+        let result_sort_index: Vec<ResultSortIndex> = Vec::new();
+        let mut search_result = SearchResultObject {
+            topk_candidates: MinHeap::new(
+                0,
+                shard_ref,
+                query_string.is_empty(),
+                &result_sort_index,
+            ),
+            query_facets: Vec::new(),
+            skip_facet_count: false,
+        };
+
+        let facet_filter_sparse = set_facet_filter_sparse(shard_ref, &facet_filter);
+
+        let _ = set_query_facets(shard_ref, &mut search_result, &query_facets);
 
         let non_affine = shard_ref.max_vector_value == f32::MIN;
 
@@ -1255,7 +1261,7 @@ impl SearchVectorShard for ShardArc {
         for item in field_filter.iter() {
             match shard_ref.schema_map.get(item) {
                 Some(value) => {
-                    if value.index_lexical {
+                    if value.index_vector {
                         field_filter_set.insert(value.indexed_field_id as u16);
                     }
                 }
@@ -1392,7 +1398,7 @@ impl SearchVectorShard for ShardArc {
                         level_id as u32,
                         similarity,
                         similarity,
-                        shard_ref.meta.id,
+                        shard_ref.index_config.id,
                     );
                 }
 
@@ -1439,45 +1445,55 @@ impl SearchVectorShard for ShardArc {
                         if field_filter_set.is_empty()
                             || field_filter_set.contains(&(record.header.field_id as u16))
                         {
-                            let scale_norm = if enable_scale {
-                                Some((
-                                    query_embedding.1,
-                                    query_embedding.2,
-                                    query_embedding.3,
-                                    query_embedding.4,
-                                    record.header.scale,
-                                    record.header.norm,
-                                    record.header.zero_point,
-                                    record.header.sum_q,
-                                ))
-                            } else {
-                                None
-                            };
-                            let similarity = if shard_ref.is_simd {
-                                similarity_embedding_view_simd(
-                                    &query_simd,
-                                    &record.embedding,
-                                    scale_norm,
-                                    vector_similarity,
-                                    shard_ref.quantization,
-                                    non_affine,
-                                )
-                            } else {
-                                similarity_embedding_view(
-                                    &query_embedding.0,
-                                    &record.embedding,
-                                    scale_norm,
-                                    vector_similarity,
-                                    shard_ref.quantization,
-                                    non_affine,
-                                )
-                            };
-
                             let doc_id = (level_id << 16) | (record.header.doc_id as usize);
 
                             if shard_ref.delete_hashset.is_empty()
                                 || !shard_ref.delete_hashset.contains(&doc_id)
                             {
+                                if !facet_filter.is_empty()
+                                    && is_facet_filter(shard_ref, &facet_filter_sparse, doc_id)
+                                {
+                                    continue;
+                                };
+
+                                if result_type != ResultType::Topk {
+                                    facet_count(shard_ref, &mut search_result, doc_id);
+                                }
+
+                                let scale_norm = if enable_scale {
+                                    Some((
+                                        query_embedding.1,
+                                        query_embedding.2,
+                                        query_embedding.3,
+                                        query_embedding.4,
+                                        record.header.scale,
+                                        record.header.norm,
+                                        record.header.zero_point,
+                                        record.header.sum_q,
+                                    ))
+                                } else {
+                                    None
+                                };
+                                let similarity = if shard_ref.is_simd {
+                                    similarity_embedding_view_simd(
+                                        &query_simd,
+                                        &record.embedding,
+                                        scale_norm,
+                                        vector_similarity,
+                                        shard_ref.quantization,
+                                        non_affine,
+                                    )
+                                } else {
+                                    similarity_embedding_view(
+                                        &query_embedding.0,
+                                        &record.embedding,
+                                        scale_norm,
+                                        vector_similarity,
+                                        shard_ref.quantization,
+                                        non_affine,
+                                    )
+                                };
+
                                 top_k.push(
                                     doc_id,
                                     record.header.field_id,
@@ -1486,7 +1502,7 @@ impl SearchVectorShard for ShardArc {
                                     level_id as u32,
                                     *cluster_score,
                                     similarity,
-                                    shard_ref.meta.id,
+                                    shard_ref.index_config.id,
                                 );
                             }
                         }
@@ -1510,7 +1526,7 @@ impl SearchVectorShard for ShardArc {
                 #[cfg(feature = "vb")]
                 level_id: item.level_id,
                 #[cfg(feature = "vb")]
-                shard_id: shard_ref.meta.id as u32,
+                shard_id: shard_ref.index_config.id as u32,
                 #[cfg(feature = "vb")]
                 cluster_id: item.cluster_id,
                 #[cfg(feature = "vb")]
@@ -1533,11 +1549,93 @@ impl SearchVectorShard for ShardArc {
             result_object.results.push(result);
         }
 
-        result_object.result_count = top_k.len;
-        result_object.result_count_total = top_k.result_count_total;
+        result_object.count = top_k.len;
+        result_object.count_total = top_k.result_count_total;
         result_object.observed_vector_count = top_k.observed_vector_count;
         result_object.observed_cluster_count = observed_cluster_count;
 
+        get_query_facets(
+            shard_ref,
+            &mut search_result,
+            &query_string,
+            enable_empty_query,
+            query_facets,
+            &mut result_object,
+            facet_cap,
+        );
+
         result_object
     }
+}
+
+/// Return average and maximum vector count per cluster, and total number of clusters, and dead cluster percentage.
+/// Ignore levels that have less than 65_536 documents.
+pub async fn cluster_stats(index_arc: IndexArc) -> (usize, usize, usize, f64) {
+    let index_ref = index_arc.read().await;
+    let shard_vec = index_ref.shard_vec.clone();
+    drop(index_ref);
+
+    let mut vector_count_sum = 0;
+    let mut vector_count_max = 0;
+    let mut cluster_count_sum = 0;
+    let mut dead_cluster_count_sum = 0;
+
+    for shard in shard_vec {
+        let mut offset = 0;
+
+        let shard_ref = shard.read().await;
+        let vector_dimensions = shard_ref.vector_dimensions;
+        let vector_type = match shard_ref.quantization {
+            Quantization::ScalarQuantizationI8 => Precision::I8,
+            Quantization::TurboQuantI8 => Precision::I8,
+            _ => shard_ref.vector_precision,
+        };
+        let vector_size = size_of::<VectorHeader>()
+            + (vector_dimensions
+                * match vector_type {
+                    Precision::F32 => 4,
+                    Precision::I8 => 1,
+                    Precision::None => 0,
+                });
+
+        for level_id in 0..shard_ref.level_index.len() {
+            if level_id >= shard_ref.indexed_doc_count / 65_536 {
+                break;
+            }
+
+            let cluster_number_bytes = &shard_ref.vector_file_mmap[offset..offset + 4];
+            let cluster_number =
+                u32::from_le_bytes(cluster_number_bytes.try_into().unwrap()) as usize;
+            offset += 4;
+
+            cluster_count_sum += cluster_number;
+
+            let mut level_vectors_count = 0;
+            for _cluster_id in 0..cluster_number {
+                let cluster_header_bytes = &shard_ref.vector_file_mmap[offset..offset + 4];
+
+                let child_count = u32::from_le_bytes(cluster_header_bytes.try_into().unwrap());
+
+                offset += 4;
+                level_vectors_count += child_count;
+                vector_count_sum += child_count as usize;
+                if child_count < 10 {
+                    dead_cluster_count_sum += 1;
+                }
+                if child_count as usize > vector_count_max {
+                    vector_count_max = child_count as usize;
+                }
+            }
+            offset += level_vectors_count as usize * vector_size;
+        }
+    }
+
+    let vector_counts_avg = vector_count_sum.checked_div(cluster_count_sum).unwrap_or(0);
+
+    (
+        vector_counts_avg,
+        vector_count_max,
+        cluster_count_sum,
+        dead_cluster_count_sum as f64 / cluster_count_sum as f64,
+    )
 }

@@ -15,7 +15,7 @@ use crate::{
     add_result::{PostingListObjectSingle, add_result_singleterm_multifield},
     index::{Index, IndexArc, NgramType, Shard},
     min_heap::Result,
-    search::{FilterSparse, ResultObject, ResultSort, ResultType, SearchResult, SortOrder},
+    search::{FilterSparse, ResultSort, ResultType, SearchResult, SearchResultObject, SortOrder},
 };
 
 /// Iterator result
@@ -43,12 +43,6 @@ pub struct IteratorResult {
 /// The iterator guarantees that only valid document IDs are returned, even though document IDs are not strictly continuous.
 /// Document IDs can also be fetched in batches, reducing round trips and significantly improving performance, especially when using the REST API.
 /// Typical use cases include index export, conversion, analytics, audits, and inspection.
-/// Explanation of "eventually continuous" docid:
-/// In SeekStorm, document IDs become continuous over time. In a multi-sharded index, each shard maintains its own document ID space.
-/// Because documents are distributed across shards in a non-deterministic, load-dependent way, shard-local document IDs advance at different rates.
-/// When these are mapped to global document IDs, temporary gaps can appear.
-/// As a result, simply iterating from 0 to the total document count may encounter invalid IDs near the end.
-/// The Document Iterator abstracts this complexity and reliably returns only valid document IDs.
 /// - docid=None, take>0: **skip first s document IDs**, then **take next t document IDs** of an index.
 /// - docid=None, take<0: **skip last s document IDs**, then **take previous t document IDs** of an index.
 /// - docid=Some, take>0: **skip next s document IDs**, then **take next t document IDs** of an index, relative to a given document ID, with end-of-index indicator.
@@ -70,12 +64,6 @@ pub trait GetIterator {
     /// The iterator guarantees that only valid document IDs are returned, even though document IDs are not strictly continuous.
     /// Document IDs can also be fetched in batches, reducing round trips and significantly improving performance, especially when using the REST API.
     /// Typical use cases include index export, conversion, analytics, audits, and inspection.
-    /// Explanation of "eventually continuous" docid:
-    /// In SeekStorm, document IDs become continuous over time. In a multi-sharded index, each shard maintains its own document ID space.
-    /// Because documents are distributed across shards in a non-deterministic, load-dependent way, shard-local document IDs advance at different rates.
-    /// When these are mapped to global document IDs, temporary gaps can appear.
-    /// As a result, simply iterating from 0 to the total document count may encounter invalid IDs near the end.
-    /// The Document Iterator abstracts this complexity and reliably returns only valid document IDs.
     /// - docid=None, take>0: **skip first s document IDs**, then **take next t document IDs** of an index.
     /// - docid=None, take<0: **skip last s document IDs**, then **take previous t document IDs** of an index.
     /// - docid=Some, take>0: **skip next s document IDs**, then **take next t document IDs** of an index, relative to a given document ID, with end-of-index indicator.
@@ -318,7 +306,7 @@ pub(crate) async fn search_iterator_shard(
     result_type: ResultType,
     _include_uncommitted: bool,
     result_count_arc: &Arc<AtomicUsize>,
-    search_result: &mut SearchResult<'_>,
+    search_result: &mut SearchResultObject<'_>,
     top_k: usize,
     facet_filter: &[FilterSparse],
 ) {
@@ -348,8 +336,10 @@ pub(crate) async fn search_iterator_shard(
             &result_type,
             &AHashSet::new(),
             facet_filter,
+            &mut [],
             &plo_single,
             &mut not_query_list,
+            false,
             0.0,
         );
     }
@@ -364,21 +354,23 @@ pub(crate) async fn search_iterator_index(
     result_type: ResultType,
     _include_uncommitted: bool,
     result_sort: Vec<ResultSort>,
-) -> ResultObject {
-    let mut result_object = ResultObject {
+) -> SearchResult {
+    let mut result_object = SearchResult {
         original_query: "".to_string(),
         query: "".to_string(),
         query_terms: Vec::new(),
-        result_count: 0,
-        result_count_total: 0,
+        offset,
+        length,
+        count: 0,
+        count_total: 0,
         observed_vector_count: 0,
         observed_cluster_count: 0,
         results: Vec::new(),
+        documents: Vec::new(),
         facets: AHashMap::new(),
         suggestions: Vec::new(),
+        time: 0,
     };
-
-    let indexed_doc_count = index_arc.read().await.indexed_doc_count().await;
 
     if result_type != ResultType::Count {
         let iterator = if result_sort.len() == 1
@@ -405,9 +397,9 @@ pub(crate) async fn search_iterator_index(
             });
         }
 
-        result_object.result_count = result_object.results.len();
+        result_object.count = result_object.results.len();
     }
-    result_object.result_count_total = indexed_doc_count;
+    result_object.count_total = index_arc.read().await.current_doc_count().await;
 
     result_object
 }

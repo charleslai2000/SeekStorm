@@ -1,24 +1,29 @@
-use crate::INDEX_RUNTIME;
-use crate::geo_search::{decode_morton_2_d, point_distance_to_morton_range};
+use crate::geo_search::{decode_morton_2_d, point_distance_to_morton_ranges};
+use crate::highlighter::{Highlight, highlighter};
+pub use crate::index::DistanceUnit;
 use crate::index::{
-    DOCUMENT_LENGTH_COMPRESSION, DistanceUnit, Facet, FieldType, NgramType, ResultFacet, Shard,
-    ShardArc,
+    DOCUMENT_LENGTH_COMPRESSION, DistanceField, Document, Facet, FieldType, IS_SYSTEM_LE,
+    NgramType, ParallelSearch, ResultFacet, Shard, ShardArc,
 };
 use crate::iterator::{search_iterator_index, search_iterator_shard};
 use crate::min_heap::{Result, result_ordering_root};
 use crate::tokenizer::{tokenizer, tokenizer_lite};
 use crate::union::{union_docid_2, union_docid_3};
 use crate::utils::{
-    read_f32, read_f64, read_i8, read_i16, read_i32, read_i64, read_u8, read_u16, read_u32,
-    read_u64,
+    decode_bytes_from_base64_string, read_f32, read_f64, read_i8, read_i16, read_i32, read_i64,
+    read_u8, read_u16, read_u32, read_u64,
 };
 #[cfg(feature = "vb")]
 use crate::vector::ResultSource;
-use crate::vector::{Embedding, Inference, Quantization, SearchVectorShard};
+use crate::vector::{
+    Embedding, Inference, Precision, Quantization, embed_uncommitted_vectors,
+    embedding_from_bytes_be,
+};
 use crate::vector_similarity::{
     AnnMode, QuantizedVector, VectorSimilarity, normalize_f32, normalize_f32_simd,
     quantize_f32_to_i8, quantize_f32_to_i8_simd,
 };
+use crate::{INDEX_RUNTIME, SPIN_GATE};
 use crate::{
     index::{
         AccessType, BlockObjectIndex, DUMMY_VEC, DUMMY_VEC_8, Index, IndexArc, LexicalSimilarity,
@@ -37,6 +42,7 @@ use itertools::Itertools;
 use num::FromPrimitive;
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
+use std::collections::HashSet;
 use std::mem::discriminant;
 use std::ops::Range;
 use std::sync::{
@@ -48,19 +54,391 @@ use utoipa::ToSchema;
 
 use symspell_complete_rs::Suggestion;
 
+/// Query vector for semantic search.
+/// JSON string = base64-encoded vector, JSON array = numeric values.
+/// The element type (f32 or i8) is taken from the index's vector field definition at search time.
+#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
+#[serde(untagged)]
+pub enum QueryVector {
+    /// Base64-encoded raw vector bytes.
+    Base64(String),
+    /// Vector as array of numbers.
+    VecF32(Vec<f32>),
+    /// Already typed embedding F32 or I8 (library only):
+    #[serde(skip)]
+    #[schema(skip)]
+    Embedding(Embedding),
+}
+
+impl QueryVector {
+    pub(crate) fn into_embedding(
+        self,
+        precision: Precision,
+        dimensions: usize,
+    ) -> Option<Embedding> {
+        match (self, precision) {
+            (QueryVector::VecF32(vector), Precision::F32) if vector.len() == dimensions => {
+                Some(Embedding::F32(vector))
+            }
+
+            (QueryVector::VecF32(vector), Precision::I8) if vector.len() == dimensions => {
+                let mut out = Vec::with_capacity(vector.len());
+                for x in vector {
+                    out.push(x as i8);
+                }
+                Some(Embedding::I8(out))
+            }
+
+            (QueryVector::Base64(string_base64), _) => {
+                if let Ok(bytes) = decode_bytes_from_base64_string(&string_base64) {
+                    embedding_from_bytes_be(&bytes, precision, dimensions, *IS_SYSTEM_LE)
+                } else {
+                    None
+                }
+            }
+
+            (QueryVector::Embedding(embedding), _) => {
+                let valid = match (&embedding, precision) {
+                    (Embedding::F32(vector), Precision::F32) => vector.len() == dimensions,
+                    (Embedding::I8(vector), Precision::I8) => vector.len() == dimensions,
+                    _ => false,
+                };
+                valid.then_some(embedding)
+            }
+
+            _ => None,
+        }
+    }
+}
+
+impl From<Vec<f32>> for QueryVector {
+    fn from(v: Vec<f32>) -> Self {
+        QueryVector::Embedding(Embedding::F32(v))
+    }
+}
+
+impl From<Vec<i8>> for QueryVector {
+    fn from(v: Vec<i8>) -> Self {
+        QueryVector::Embedding(Embedding::I8(v))
+    }
+}
+
+impl From<String> for QueryVector {
+    fn from(s: String) -> Self {
+        QueryVector::Base64(s)
+    }
+}
+
+impl From<&str> for QueryVector {
+    fn from(s: &str) -> Self {
+        QueryVector::Base64(s.to_owned())
+    }
+}
+
+impl From<Embedding> for QueryVector {
+    fn from(e: Embedding) -> Self {
+        QueryVector::Embedding(e)
+    }
+}
+
+/// Options for document retrieval
+#[derive(Deserialize, Serialize, Clone, ToSchema, Debug, Default)]
+pub struct DocumentOption {
+    /// Specify names of fields to return in the search results, where SchemaField.store is set at index time. If empty then all stored fields are returned.
+    #[serde(default)]
+    pub fields: Vec<String>,
+    /// Specify distance fields to derive at query time and return in the search results.
+    #[serde(default)]
+    pub distance_fields: Vec<DistanceField>,
+    /// Specify field names where to create keyword-in-context fragments and highlight query terms.
+    #[serde(default)]
+    pub highlights: Vec<Highlight>,
+}
+
+/// Search request object
+#[derive(Deserialize, Serialize, Clone, ToSchema, Debug)]
+#[serde(default)]
+pub struct SearchRequest<'a> {
+    /// Query string
+    ///
+    /// The following query operators are recognized and overwrite the `query_type_default` setting:
+    /// - **|** (Union, OR, disjunction, SHOULD, optional),
+    /// - **+** (Intersection, AND, conjunction, MUST, required, mandatory),
+    /// - **""** (Phrase, exact match),
+    /// - **-** (Not, MUST_NOT, exclude),
+    #[serde(alias = "query")]
+    pub query_string: &'a str,
+    /// Optional query vector: If None, then the query vector is derived from the query string using the specified model.
+    /// If Some, then the query vector is used for semantic search and the query string is only used for lexical search and highlighting.
+    pub query_vector: Option<QueryVector>,
+    #[schema(default = false, example = false)]
+    /// Enable empty query: if true, an empty query string iterates through all indexed documents, supporting the query parameters: offset, length, query_facets, facet_filter, result_sort,
+    /// otherwise an empty query string returns no results.
+    /// Typical use cases include index browsing, index export, conversion, analytics, audits, and inspection.
+    pub enable_empty_query: bool,
+    #[schema(minimum = 0, default = 0, example = 0)]
+    /// Offset of search results to return.
+    pub offset: usize,
+    /// Number of search results to return.
+    /// With length=0, resultType::TopkCount will be automatically downgraded to resultType::Count, returning the number of results only, without returning the results itself.
+    #[schema(minimum = 1, default = 10, example = 10)]
+    pub length: usize,
+    /// Specify the type of search results to return: Count, Topk, TopkCount.
+    /// Facets are only returned for Count and TopkCount, because Topk only returns the top-k results and does no exhaustive counting.
+    pub result_type: ResultType,
+    /// True real-time search: include indexed, but uncommitted documents into search results.
+    #[serde(alias = "realtime")]
+    pub include_uncommitted: bool,
+    /// Specify field names where to search at query time, whereas SchemaField.indexed is set at index time. If empty then all indexed fields are searched.
+    /// Field filters are active *during* vector and lexical search.
+    #[schema(example = json!(["title"]))]
+    pub field_filter: Vec<String>,
+    /// Facets to return with search results: Must be set if facets should be returned in [`SearchResult`]. If empty then no facets are returned.
+    /// Facets are only enabled on facet fields that are defined in schema at create_index!
+    /// Query facets are active *during* vector and lexical search.
+    /// Facet fields are only collected, counted and returned for ResultType::Count and ResultType::TopkCount, but not for ResultType::Topk.
+    /// The prefix property of a QueryFacet allows at query time to filter the returned facet values to those matching a given prefix, if there are too many distinct values per facet field.
+    /// The length property of a QueryFacet allows at query time limiting the number of returned distinct values per facet field, if there are too many distinct values.  The QueryFacet can be used to improve the usability in an UI.
+    /// If the length property of a QueryFacet is set to 0 then no facet values for that facet are collected, counted and returned at query time. That decreases the query latency significantly.
+    /// The facet values are sorted by the frequency of the appearance of the value within the indexed documents matching the query in descending order.
+    /// Examples:
+    /// ```rust ,no_run
+    /// use seekstorm::prelude::*;
+    /// let query_facets = vec![QueryFacet::String16 {field: "language".into(),prefix: "ger".into(),length: 5},QueryFacet::String16 {field: "brand".into(),prefix: "a".into(),length: 5}];
+    /// let query_facets = vec![QueryFacet::U8 {field: "age".into(), range_type: RangeType::CountWithinRange, ranges: vec![("0-20".into(), 0),("20-40".into(), 20), ("40-60".into(), 40),("60-80".into(), 60), ("80-100".into(), 80)]}];
+    /// let query_facets = vec![QueryFacet::Point {field: "location".into(),base:vec![38.8951, -77.0364],unit:DistanceUnit::Kilometers,range_type: RangeType::CountWithinRange,ranges: vec![ ("0-200".into(), 0.0),("200-400".into(), 200.0), ("400-600".into(), 400.0), ("600-800".into(), 600.0), ("800-1000".into(), 800.0)]}];
+    /// ```
+    pub query_facets: Vec<QueryFacet>,
+    /// Facet filters to filter search results by facet values: if empty then no facet filters are applied. Facet filters are only enabled on facet fields that are defined in schema at create_index!
+    /// Search results are filtered to documents matching specific string values or numerical ranges in the facet fields. If set to Vec::new() then result are not facet filtered.
+    /// Facet filters are active *during* vector and lexical search.
+    /// The filter parameter filters the returned results to those documents both matching the query AND matching for all (boolean AND) stated facet filter fields at least one (boolean OR) of the stated values.
+    /// If the query is changed and/or the facet filter is changed then both search results and facet counts are changed:
+    /// the query facets are counted over all documents matching the query and the facet filter.
+    ///   Examples:
+    /// ```rust ,no_run
+    /// use seekstorm::prelude::*;
+    /// let facet_filter=vec![FacetFilter::String16{field:"language".into(),filter:vec!["german".into()]},FacetFilter::String16{field:"brand".into(),filter:vec!["apple".into(),"google".into()]}];
+    /// let facet_filter=vec![FacetFilter::U8{field:"age".into(),filter: 21..65}];
+    /// let facet_filter = vec![FacetFilter::Point {field: "location".into(),filter: (vec![38.8951, -77.0364], 0.0..1000.0, DistanceUnit::Kilometers)}];
+    /// ```
+    pub facet_filter: Vec<FacetFilter>,
+    /// Sort field and order: Search results are sorted by the specified facet field, either in ascending or descending order.
+    /// If no sort field is specified, then the search results are sorted by rank in descending order per default.
+    /// Multiple sort fields are combined by a "sort by, then sort by"-method ("tie-breaking"-algorithm).
+    /// The results are sorted by the first field, and only for those results where the first field value is identical (tie) the results are sub-sorted by the second field,
+    /// until the n-th field value is either not equal or the last field is reached.
+    /// A special _score field (BM25x), reflecting how relevant the result is for a given search query (phrase match, match in title etc.) can be combined with any of the other sort fields as primary, secondary or n-th search criterium.
+    /// Sort is only enabled on facet fields that are defined in schema at create_index!
+    /// Examples:
+    /// ```rust ,no_run
+    /// use seekstorm::prelude::*;
+    /// let result_sort = vec![ResultSort {field: "price".into(), order: SortOrder::Descending, base: FacetValue::None},ResultSort {field: "language".into(), order: SortOrder::Ascending, base: FacetValue::None}];
+    /// let result_sort = vec![ResultSort {field: "location".into(),order: SortOrder::Ascending, base: FacetValue::Point(vec![38.8951, -77.0364])}];
+    /// ```
+    #[schema(example = json!([{"field": "date", "order": "Ascending", "base": "None" }]))]
+    pub result_sort: Vec<ResultSort>,
+    /// Specify default query type: (default=Union).
+    /// Set `query_type_default=QueryType::Intersection` for typical web search engine input box behavior.
+    /// The `query_type_default` setting can be overwritten by query operators within the query string (`+` `-` `""`).
+    /// The interpretation of operator chars within the query string (set `query_type=QueryType::Union`) allows to specify advanced search operations via a simple search box.
+    /// | `query_type_default` | query string      | meaning              |
+    /// |----------------------|-------------------|----------------------|
+    /// | `Union`              | `red apple`       | OR                   |
+    /// | `Intersection`       | `red apple`       | AND                  |
+    /// | `Union`              | `+red +apple`     | AND via operators    |
+    /// | `Phrase`             | `red apple`       | phrase               |
+    /// | `Union`              | `\"red apple\"`   | phrase via operators |
+    /// | `Union`              | `apple -red`      | NOT                  |
+    /// | `Union`              | `+\"the who\" +uk`| phrase + intersection|
+    #[schema(example = QueryType::Intersection)]
+    pub query_type_default: QueryType,
+    /// Specify query rewriting method for search query correction and completion: (default=SearchOnly).
+    /// Enables query rewriting features such as spelling correction and query auto-completion (QAC).
+    /// The spelling correction of multi-term query strings handles three cases:
+    /// 1. mistakenly inserted space into a correct term led to two incorrect terms: `hels inki` -> `helsinki`
+    /// 2. mistakenly omitted space between two correct terms led to one incorrect combined term: `modernart` -> `modern art`
+    /// 3. multiple independent input terms with/without spelling errors: `cinese indastrialication` -> `chinese industrialization`
+    ///
+    /// Query correction/completion supports phrases "", but is disabled, if +- operators are used,  or if a opening quote is used after the first term, or if a closing quote is used before the last term.
+    /// See QueryRewriting enum for details.
+    /// ⚠️ In addition to setting the query_rewriting parameter per query, the incremental creation of the Symspell dictionary during the indexing of documents has to be enabled via the create_index parameter `index_config.spelling_correction`.
+    ///
+    /// Facets:
+    /// If query_string is empty and enable_empty_query is false, then no query is executed and index facets (collected at index time) are returned.
+    /// Otherwise query facets (collected at query time) are returned, counted over the documents matching the query and the facet filter.
+    ///
+    /// Facets are defined in 3 different places:
+    /// - the facet fields are defined in schema at create_index,
+    /// - the facet field values are set in index_document at index time,
+    /// - the query_facets/facet_filter search parameters are specified at query time.
+    ///
+    /// Facets are then returned in [`SearchResult`].
+    #[schema(example = QueryRewriting::SearchOnly)]
+    pub query_rewriting: QueryRewriting,
+    /// Specify search mode: (default=Lexical).
+    #[schema(example = SearchMode::Lexical)]
+    pub search_mode: SearchMode,
+    /// Specify options for returning documents in the search results.
+    /// If None, no documents are returned.
+    /// If Some, the specified options are used to control which fields, distance fields, and highlights are returned.
+    /// If you just want to return the full documents with all stored fields, without highlighting or distance fields, you can set this to `return_documents: Some(Default::default()),`
+    /// ⚠️ Benchmarking: Usually set `return_document` to `None` when benchmarking.
+    /// The document ID and score of the top-k hits, as well as the result counts, are still returned,
+    /// but the full documents are not loaded, decompressed, and deserialized.
+    /// Returning documents directly from a search request adds latency,
+    /// so setting `return_document` to `None` allows for a fair comparison with libraries that don't offer that convenience.
+    #[serde(default = "return_documents_default_api")]
+    pub return_documents: Option<DocumentOption>,
+}
+
+impl Default for SearchRequest<'_> {
+    fn default() -> Self {
+        Self {
+            query_string: "",
+            query_vector: None,
+            enable_empty_query: false,
+            offset: 0,
+            length: 10,
+            result_type: ResultType::default(),
+            include_uncommitted: false,
+
+            field_filter: Vec::new(),
+            query_facets: Vec::new(),
+            facet_filter: Vec::new(),
+            result_sort: Vec::new(),
+            query_type_default: QueryType::Union,
+            query_rewriting: QueryRewriting::SearchOnly,
+            search_mode: SearchMode::Lexical,
+
+            return_documents: Some(DocumentOption {
+                fields: Vec::new(),
+                distance_fields: Vec::new(),
+                highlights: Vec::new(),
+            }),
+        }
+    }
+}
+
+fn return_documents_default_api() -> Option<DocumentOption> {
+    Some(DocumentOption {
+        fields: Vec::new(),
+        distance_fields: Vec::new(),
+        highlights: Vec::new(),
+    })
+}
+
+impl<'a> SearchRequest<'a> {
+    /// Create a new `SearchRequest` with the given query string.
+    #[must_use]
+    pub fn new(query_string: &'a str) -> Self {
+        Self {
+            query_string,
+            ..Default::default()
+        }
+    }
+    /// Set the query vector for the search.
+    #[must_use]
+    pub fn query_vector(mut self, v: impl Into<QueryVector>) -> Self {
+        self.query_vector = Some(v.into());
+        self
+    }
+    /// Set the query vector for the search, using an `Option` (e.g. `Option<Embedding>`).
+    #[must_use]
+    pub fn query_vector_opt(mut self, v: Option<impl Into<QueryVector>>) -> Self {
+        self.query_vector = v.map(Into::into);
+        self
+    }
+    /// Set the offset for the search results.
+    #[must_use]
+    pub fn offset(mut self, n: usize) -> Self {
+        self.offset = n;
+        self
+    }
+    /// Set the number of search results to return.
+    #[must_use]
+    pub fn length(mut self, n: usize) -> Self {
+        self.length = n;
+        self
+    }
+    /// Include uncommitted documents in the search results.
+    #[must_use]
+    pub fn include_uncommitted(mut self, b: bool) -> Self {
+        self.include_uncommitted = b;
+        self
+    }
+    /// Set the field filter for the search.
+    #[must_use]
+    pub fn field_filter(mut self, f: Vec<String>) -> Self {
+        self.field_filter = f;
+        self
+    }
+    /// Set the query facets for the search.
+    #[must_use]
+    pub fn query_facets(mut self, f: Vec<QueryFacet>) -> Self {
+        self.query_facets = f;
+        self
+    }
+    /// Set the facet filter for the search.
+    #[must_use]
+    pub fn facet_filter(mut self, f: Vec<FacetFilter>) -> Self {
+        self.facet_filter = f;
+        self
+    }
+    /// Set the result sort order for the search.
+    #[must_use]
+    pub fn result_sort(mut self, s: Vec<ResultSort>) -> Self {
+        self.result_sort = s;
+        self
+    }
+    /// Set the search mode.
+    #[must_use]
+    pub fn search_mode(mut self, m: SearchMode) -> Self {
+        self.search_mode = m;
+        self
+    }
+    /// Set the default query type.
+    #[must_use]
+    pub fn query_type_default(mut self, qt: QueryType) -> Self {
+        self.query_type_default = qt;
+        self
+    }
+
+    /// Set the result type for the search.
+    #[must_use]
+    pub fn result_type(mut self, rt: ResultType) -> Self {
+        self.result_type = rt;
+        self
+    }
+
+    /// Set the query rewriting mode.
+    #[must_use]
+    pub fn query_rewriting(mut self, qr: QueryRewriting) -> Self {
+        self.query_rewriting = qr;
+        self
+    }
+
+    /// Set the return documents option for the search results.
+    #[must_use]
+    pub fn return_documents(mut self, rd: Option<DocumentOption>) -> Self {
+        self.return_documents = rd;
+        self
+    }
+}
+
 /// Specifies the default QueryType: The following query types are supported:
-/// - **Union** (OR, disjunction),
-/// - **Intersection** (AND, conjunction),
+/// - **Union** (|, OR, disjunction, SHOULD),
+/// - **Intersection** (+, AND, conjunction, MUST),
 /// - **Phrase** (""),
-/// - **Not** (-).
+/// - **Not** (-, MUST_NOT).
 ///
 /// The default QueryType is superseded if the query parser detects that a different query type is specified within the query string (+ - "").
 #[derive(Default, PartialEq, Clone, Debug, Serialize, Deserialize, ToSchema)]
 pub enum QueryType {
-    /// Union (OR, disjunction)
+    /// Union (|, OR, disjunction, SHOULD)
     #[default]
     Union = 0,
-    /// Intersection (AND, conjunction)
+    /// Intersection (+, AND, conjunction, MUST)
     Intersection = 1,
     /// Phrase ("")
     Phrase = 2,
@@ -175,41 +553,49 @@ pub enum ResultType {
     TopkCount = 2,
 }
 
-pub(crate) struct SearchResult<'a> {
+pub(crate) struct SearchResultObject<'a> {
     pub topk_candidates: MinHeap<'a>,
     pub query_facets: Vec<ResultFacet>,
     pub skip_facet_count: bool,
 }
 
 /// Contains the results returned when searching the index.
-#[derive(Default, Debug, Deserialize, Serialize, Clone)]
-pub struct ResultObject {
+#[derive(Default, Debug, Deserialize, Serialize, Clone, ToSchema)]
+pub struct SearchResult {
     /// Search query string
     pub original_query: String,
     /// Search query string after any automatic query correction or completion
     pub query: String,
     /// Vector of search query terms. Can be used e.g. for custom highlighting.
     pub query_terms: Vec<String>,
+    /// Offset of the returned search results
+    pub offset: usize,
+    /// Number of requested search results
+    pub length: usize,
     /// Number of returned search results. Identical to results.len()
-    pub result_count: usize,
-
+    pub count: usize,
     /// Total number of search results that match the query
-    /// result_count_total is only accurate if result_type=TopkCount or ResultType=Count, but not for ResultType=Topk
-    pub result_count_total: usize,
-
+    /// count_total is only accurate if result_type=TopkCount or ResultType=Count, but not for ResultType=Topk (then it is set to count).
+    pub count_total: usize,
     ///number of vectors observed during search
     pub observed_vector_count: usize,
-
     ///number of clusters observed during search
     pub observed_cluster_count: usize,
 
     /// List of search results: doc ID and BM25 score
     pub results: Vec<Result>,
+    #[schema(value_type=Vec<HashMap<String, serde_json::Value>>)]
+    /// Vector of search result documents
+    pub documents: Vec<Document>,
     /// List of facet fields: field name and vector of unique values and their counts.
     /// Unique values and their counts are only accurate if result_type=TopkCount or ResultType=Count, but not for ResultType=Topk
+    #[schema(value_type=HashMap<String, Vec<(String, usize)>>)]
     pub facets: AHashMap<String, Facet>,
+
     ///Suggestions for auto complete and spelling correction.
     pub suggestions: Vec<String>,
+    /// Time taken to execute the search query in nanoseconds
+    pub time: u128,
 }
 
 /// Create query_list and non_unique_query_list
@@ -418,7 +804,7 @@ pub enum Ranges {
 }
 
 /// FacetValue: Facet field value types
-#[derive(Clone, PartialEq, Serialize, Deserialize, ToSchema, Debug)]
+#[derive(Clone, PartialEq, Serialize, Deserialize, ToSchema, Debug, Default)]
 pub enum FacetValue {
     /// Boolean value
     Bool(bool),
@@ -451,6 +837,7 @@ pub enum FacetValue {
     /// Point value: latitude/lat, longitude/lon
     Point(Point),
     /// No value
+    #[default]
     None,
 }
 
@@ -875,7 +1262,12 @@ pub(crate) enum FilterSparse {
     F64(Range<f64>),
     String16(Vec<u16>),
     String32(Vec<u32>),
-    Point(Point, Range<f64>, DistanceUnit, Range<u64>),
+    Point(
+        Point,
+        Range<f64>,
+        DistanceUnit,
+        Vec<std::ops::RangeInclusive<u64>>,
+    ),
     #[default]
     None,
 }
@@ -897,6 +1289,7 @@ pub struct ResultSort {
     /// Sort order: Ascending or Descending
     pub order: SortOrder,
     /// Base value/point for (geo) proximity sorting
+    #[serde(default)]
     pub base: FacetValue,
 }
 
@@ -915,258 +1308,86 @@ pub(crate) struct ResultSortIndex<'a> {
 /// longitude lon
 pub type Point = Vec<f64>;
 
-#[allow(clippy::too_many_arguments)]
+/// Search the index using a [`SearchRequest`].
 #[allow(async_fn_in_trait)]
-/// Search the index for all indexed documents, both for committed and uncommitted documents.
-/// The latter enables true realtime search: documents are available for search in exact the same millisecond they are indexed.
-/// Arguments:
-/// * `query_string`: query string `+` `-` `""` search operators are recognized.
-/// * `query_type_default`: Specifiy default QueryType:
-///   * **Union**, disjunction, OR,
-///   * **Intersection**,  conjunction, AND, `+`,
-///   * **Phrase** `""`,
-///   * **Not**, except, minus `-`.
-///
-/// The default QueryType is superseded if the query parser detects that a different query type is specified within the query string (`+` `-` `""`).
-///   
-/// Boolean queries are specified in the search method either via the query_type parameter or via operator chars within the query parameter.
-/// The interpretation of operator chars within the query string (set `query_type=QueryType::Union`) allows to specify advanced search operations via a simple search box.
-///
-/// Intersection, AND `+`
-///
-/// ```rust ,no_run
-/// use seekstorm::search::QueryType;
-/// let query_type=QueryType::Union;
-/// let query_string="+red +apple".to_string();
-/// ```
-/// ```rust ,no_run
-/// use seekstorm::search::QueryType;
-/// let query_type=QueryType::Intersection;
-/// let query_string="red apple".to_string();
-/// ```
-/// Union, OR
-/// ```rust ,no_run
-/// use seekstorm::search::QueryType;
-/// let query_type=QueryType::Union;
-/// let query_string="red apple".to_string();
-/// ```
-/// Phrase `""`
-/// ```rust ,no_run
-/// use seekstorm::search::QueryType;
-/// let query_type=QueryType::Union;
-/// let query_string="\"red apple\"".to_string();
-/// ```
-/// ```rust ,no_run
-/// use seekstorm::search::QueryType;
-/// let query_type=QueryType::Phrase;
-/// let query_string="red apple".to_string();
-/// ```
-/// Except, minus, NOT `-`
-/// ```rust ,no_run
-/// use seekstorm::search::QueryType;
-/// let query_type=QueryType::Union;
-/// let query_string="apple -red".to_string();
-/// ```
-/// Mixed phrase and intersection
-/// ```rust ,no_run
-/// use seekstorm::search::QueryType;
-/// let query_type=QueryType::Union;
-/// let query_string="+\"the who\" +uk".to_string();
-/// ```
-/// * `offset`: offset of search results to return.
-/// * `length`: number of search results to return.
-///   With length=0, resultType::TopkCount will be automatically downgraded to resultType::Count, returning the number of results only, without returning the results itself.
-/// 
-/// * `result_type`: type of search results to return: Count, Topk, TopkCount.
-/// * `include_uncommitted`: true realtime search: include indexed documents which where not yet committed into search results.
-/// * `field_filter`: Specify field names where to search at querytime, whereas SchemaField.indexed is set at indextime. If set to Vec::new() then all indexed fields are searched.
-/// * `query_facets`: Must be set if facets should be returned in ResultObject. If set to Vec::new() then no facet fields are returned.
-///   Facet fields are only collected, counted and returned for ResultType::Count and ResultType::TopkCount, but not for ResultType::Topk.
-///   The prefix property of a QueryFacet allows at query time to filter the returned facet values to those matching a given prefix, if there are too many distinct values per facet field.
-///   The length property of a QueryFacet allows at query time limiting the number of returned distinct values per facet field, if there are too many distinct values.  The QueryFacet can be used to improve the usability in an UI.
-///   If the length property of a QueryFacet is set to 0 then no facet values for that facet are collected, counted and returned at query time. That decreases the query latency significantly.
-///   The facet values are sorted by the frequency of the appearance of the value within the indexed documents matching the query in descending order.
-///   Examples:
-///   query_facets = vec![QueryFacet::String16 {field: "language".into(),prefix: "ger".into(),length: 5},QueryFacet::String16 {field: "brand".into(),prefix: "a".into(),length: 5}];
-///   query_facets = vec![QueryFacet::U8 {field: "age".into(), range_type: RangeType::CountWithinRange, ranges: vec![("0-20".into(), 0),("20-40".into(), 20), ("40-60".into(), 40),("60-80".into(), 60), ("80-100".into(), 80)]}];
-///   query_facets = vec![QueryFacet::Point {field: "location".into(),base:vec![38.8951, -77.0364],unit:DistanceUnit::Kilometers,range_type: RangeType::CountWithinRange,ranges: vec![ ("0-200".into(), 0.0),("200-400".into(), 200.0), ("400-600".into(), 400.0), ("600-800".into(), 600.0), ("800-1000".into(), 800.0)]}];
-/// 
-/// * `facet_filter`: Search results are filtered to documents matching specific string values or numerical ranges in the facet fields. If set to Vec::new() then result are not facet filtered.
-///   The filter parameter filters the returned results to those documents both matching the query AND matching for all (boolean AND) stated facet filter fields at least one (boolean OR) of the stated values.
-///   If the query is changed then both facet counts and search results are changed. If the facet filter is changed then only the search results are changed, while facet counts remain unchanged.
-///   The facet counts depend only from the query and not which facet filters are selected.
-///   Examples:
-///   facet_filter=vec![FacetFilter::String{field:"language".into(),filter:vec!["german".into()]},FacetFilter::String{field:"brand".into(),filter:vec!["apple".into(),"google".into()]}];
-///   facet_filter=vec![FacetFilter::U8{field:"age".into(),filter: 21..65}];
-///   facet_filter = vec![FacetFilter::Point {field: "location".into(),filter: (vec![38.8951, -77.0364], 0.0..1000.0, DistanceUnit::Kilometers)}];
-///
-/// * `result_sort`: Sort field and order: Search results are sorted by the specified facet field, either in ascending or descending order.
-///   If no sort field is specified, then the search results are sorted by rank in descending order per default.
-///   Multiple sort fields are combined by a "sort by, then sort by"-method ("tie-breaking"-algorithm).
-///   The results are sorted by the first field, and only for those results where the first field value is identical (tie) the results are sub-sorted by the second field,
-///   until the n-th field value is either not equal or the last field is reached.
-///   A special _score field (BM25x), reflecting how relevant the result is for a given search query (phrase match, match in title etc.) can be combined with any of the other sort fields as primary, secondary or n-th search criterium.
-///   Sort is only enabled on facet fields that are defined in schema at create_index!
-///   Examples:
-///   result_sort = vec![ResultSort {field: "price".into(), order: SortOrder::Descending, base: FacetValue::None},ResultSort {field: "language".into(), order: SortOrder::Ascending, base: FacetValue::None}];
-///   result_sort = vec![ResultSort {field: "location".into(),order: SortOrder::Ascending, base: FacetValue::Point(vec![38.8951, -77.0364])}];
-///  
-///   If query_string is empty, then index facets (collected at index time) are returned, otherwise query facets (collected at query time) are returned.
-///   Facets are defined in 3 different places:
-///   the facet fields are defined in schema at create_index,
-///   the facet field values are set in index_document at index time,
-///   the query_facets/facet_filter search parameters are specified at query time.
-///   Facets are then returned in the search result object.
 pub trait Search {
-    /// Search the index for all indexed documents, both for committed and uncommitted documents.
-    /// The latter enables true realtime search: documents are available for search in exact the same millisecond they are indexed.
-    /// Arguments:
-    /// * `query_string`: query string `+` `-` `""` search operators are recognized.
-    /// * `query_type_default`: Specifiy default QueryType:
-    ///   * **Union**, disjunction, OR,
-    ///   * **Intersection**,  conjunction, AND, `+`,
-    ///   * **Phrase** `""`,
-    ///   * **Not**, except, minus `-`.
-    ///
-    /// The default QueryType is superseded if the query parser detects that a different query type is specified within the query string (`+` `-` `""`).
-    ///   
-    /// Boolean queries are specified in the search method either via the query_type parameter or via operator chars within the query parameter.
-    /// The interpretation of operator chars within the query string (set `query_type=QueryType::Union`) allows to specify advanced search operations via a simple search box.
-    ///
-    /// Intersection, AND `+`
-    ///
+    /// Search the index for all indexed documents, both committed and uncommitted.
+    /// Searching uncommitted documents (`include_uncommitted`) enables true realtime search:
+    /// documents are available for search in exactly the same millisecond they are indexed.
+    /// All search parameters (query string, query vector, paging, result type, filters, facets,
+    /// sorting, query rewriting, search mode, returned document fields) are specified
+    /// in the [`SearchRequest`] object. See its fields for details.
+    /// # Arguments
+    /// * `search_request`: a [`SearchRequest`]. Unspecified fields take their `Default` values,
+    ///   so use struct update syntax (`..Default::default()`) or the builder methods.
+    /// # Returns
+    /// A [`SearchResult`] with the results, result counts and facets.
+    /// # Examples
     /// ```rust ,no_run
-    /// use seekstorm::search::QueryType;
-    /// let query_type=QueryType::Union;
-    /// let query_string="+red +apple".to_string();
+    /// # tokio_test::block_on(async {
+    /// use std::path::Path;
+    /// use seekstorm::prelude::*;
+    /// let index_arc = open_index(Path::new("C:/index/")).await.unwrap();
+    /// // struct update syntax
+    /// let res = index_arc.search(SearchRequest {
+    ///     query_string: "rust",
+    ///     include_uncommitted: true,
+    ///     return_documents: Some(Default::default()),
+    ///     ..Default::default()
+    /// }).await;
+    /// // builder
+    /// let res = index_arc.search(SearchRequest::new("rust").length(20)).await;
+    /// // query operators within the query string (phrase + intersection)
+    /// let res = index_arc.search(SearchRequest::new("+\"the who\" +uk")).await;
+    /// // explicit default query type
+    /// let res = index_arc.search(
+    ///     SearchRequest::new("red apple").query_type_default(QueryType::Intersection)
+    /// ).await;
+    /// // hybrid lexical + vector search
+    /// let res = index_arc.search(
+    ///     SearchRequest::new("rust")
+    ///         .query_vector(vec![0.1, 0.2, 0.3])
+    ///         .search_mode(SearchMode::Hybrid {
+    ///             similarity_threshold: Some(0.7),
+    ///             ann_mode: AnnMode::All,
+    ///         })
+    /// ).await;
+    /// # });
     /// ```
-    /// ```rust ,no_run
-    /// use seekstorm::search::QueryType;
-    /// let query_type=QueryType::Intersection;
-    /// let query_string="red apple".to_string();
-    /// ```
-    /// Union, OR
-    /// ```rust ,no_run
-    /// use seekstorm::search::QueryType;
-    /// let query_type=QueryType::Union;
-    /// let query_string="red apple".to_string();
-    /// ```
-    /// Phrase `""`
-    /// ```rust ,no_run
-    /// use seekstorm::search::QueryType;
-    /// let query_type=QueryType::Union;
-    /// let query_string="\"red apple\"".to_string();
-    /// ```
-    /// ```rust ,no_run
-    /// use seekstorm::search::QueryType;
-    /// let query_type=QueryType::Phrase;
-    /// let query_string="red apple".to_string();
-    /// ```
-    /// Except, minus, NOT `-`
-    /// ```rust ,no_run
-    /// use seekstorm::search::QueryType;
-    /// let query_type=QueryType::Union;
-    /// let query_string="apple -red".to_string();
-    /// ```
-    /// Mixed phrase and intersection
-    /// ```rust ,no_run
-    /// use seekstorm::search::QueryType;
-    /// let query_type=QueryType::Union;
-    /// let query_string="+\"the who\" +uk".to_string();
-    /// ```
-    /// * `offset`: offset of search results to return.
-    /// * `length`: number of search results to return.
-    ///   With length=0, resultType::TopkCount will be automatically downgraded to resultType::Count, returning the number of results only, without returning the results itself.
-    ///
-    /// * `result_type`: type of search results to return: Count, Topk, TopkCount.
-    /// * `include_uncommitted`: true realtime search: include indexed documents which where not yet committed into search results.
-    /// * `field_filter`: Specify field names where to search at querytime, whereas SchemaField.indexed is set at indextime. If set to Vec::new() then all indexed fields are searched.
-    /// * `query_facets`: Must be set if facets should be returned in ResultObject. If set to Vec::new() then no facet fields are returned.
-    ///   Facet fields are only collected, counted and returned for ResultType::Count and ResultType::TopkCount, but not for ResultType::Topk.
-    ///   The prefix property of a QueryFacet allows at query time to filter the returned facet values to those matching a given prefix, if there are too many distinct values per facet field.
-    ///   The length property of a QueryFacet allows at query time limiting the number of returned distinct values per facet field, if there are too many distinct values.  The QueryFacet can be used to improve the usability in an UI.
-    ///   If the length property of a QueryFacet is set to 0 then no facet values for that facet are collected, counted and returned at query time. That decreases the query latency significantly.
-    ///   The facet values are sorted by the frequency of the appearance of the value within the indexed documents matching the query in descending order.
-    ///   Examples:
-    ///   query_facets = vec![QueryFacet::String16 {field: "language".into(),prefix: "ger".into(),length: 5},QueryFacet::String16 {field: "brand".into(),prefix: "a".into(),length: 5}];
-    ///   query_facets = vec![QueryFacet::U8 {field: "age".into(), range_type: RangeType::CountWithinRange, ranges: vec![("0-20".into(), 0),("20-40".into(), 20), ("40-60".into(), 40),("60-80".into(), 60), ("80-100".into(), 80)]}];
-    ///   query_facets = vec![QueryFacet::Point {field: "location".into(),base:vec![38.8951, -77.0364],unit:DistanceUnit::Kilometers,range_type: RangeType::CountWithinRange,ranges: vec![ ("0-200".into(), 0.0),("200-400".into(), 200.0), ("400-600".into(), 400.0), ("600-800".into(), 600.0), ("800-1000".into(), 800.0)]}];
-    ///
-    /// * `facet_filter`: Search results are filtered to documents matching specific string values or numerical ranges in the facet fields. If set to Vec::new() then result are not facet filtered.
-    ///   The filter parameter filters the returned results to those documents both matching the query AND matching for all (boolean AND) stated facet filter fields at least one (boolean OR) of the stated values.
-    ///   If the query is changed then both facet counts and search results are changed. If the facet filter is changed then only the search results are changed, while facet counts remain unchanged.
-    ///   The facet counts depend only from the query and not which facet filters are selected.
-    ///   Examples:
-    ///   facet_filter=vec![FacetFilter::String{field:"language".into(),filter:vec!["german".into()]},FacetFilter::String{field:"brand".into(),filter:vec!["apple".into(),"google".into()]}];
-    ///   facet_filter=vec![FacetFilter::U8{field:"age".into(),filter: 21..65}];
-    ///   facet_filter = vec![FacetFilter::Point {field: "location".into(),filter: (vec![38.8951, -77.0364], 0.0..1000.0, DistanceUnit::Kilometers)}];
-    ///
-    /// * `result_sort`: Sort field and order: Search results are sorted by the specified facet field, either in ascending or descending order.
-    ///   If no sort field is specified, then the search results are sorted by rank in descending order per default.
-    ///   Multiple sort fields are combined by a "sort by, then sort by"-method ("tie-breaking"-algorithm).
-    ///   The results are sorted by the first field, and only for those results where the first field value is identical (tie) the results are sub-sorted by the second field,
-    ///   until the n-th field value is either not equal or the last field is reached.
-    ///   A special _score field (BM25x), reflecting how relevant the result is for a given search query (phrase match, match in title etc.) can be combined with any of the other sort fields as primary, secondary or n-th search criterium.
-    ///   Sort is only enabled on facet fields that are defined in schema at create_index!
-    ///   Examples:
-    ///   result_sort = vec![ResultSort {field: "price".into(), order: SortOrder::Descending, base: FacetValue::None},ResultSort {field: "language".into(), order: SortOrder::Ascending, base: FacetValue::None}];
-    ///   result_sort = vec![ResultSort {field: "location".into(),order: SortOrder::Ascending, base: FacetValue::Point(vec![38.8951, -77.0364])}];
-    ///
-    /// * `query_rewriting`: Enables query rewriting features such as spelling correction and query auto-completion (QAC).
-    ///   The spelling correction of multi-term query strings handles three cases:
-    ///     1. mistakenly inserted space into a correct term led to two incorrect terms: `hels inki` -> `helsinki`
-    ///     2. mistakenly omitted space between two correct terms led to one incorrect combined term: `modernart` -> `modern art`
-    ///     3. multiple independent input terms with/without spelling errors: `cinese indastrialication` -> `chinese industrialization`
-    ///
-    /// Query correction/completion supports phrases "", but is disabled, if +- operators are used,  or if a opening quote is used after the first term, or if a closing quote is used before the last term.
-    /// See QueryRewriting enum for details.
-    /// ⚠️ In addition to setting the query_rewriting parameter per query, the incremental creation of the Symspell dictionary during the indexing of documents has to be enabled via the create_index parameter `meta.spelling_correction`.
-    ///  
-    /// Facets:
-    ///    If query_string is empty, then index facets (collected at index time) are returned, otherwise query facets (collected at query time) are returned.
-    ///    Facets are defined in 3 different places:
-    ///    the facet fields are defined in schema at create_index,
-    ///    the facet field values are set in index_document at index time,
-    ///    the query_facets/facet_filter search parameters are specified at query time.
-    ///    Facets are then returned in the search result object.
-    async fn search(
-        &self,
-        query_string: String,
-        query_vector: Option<Embedding>,
-        query_type_default: QueryType,
-        search_mode: SearchMode,
-        enable_empty_query: bool,
-        offset: usize,
-        length: usize,
-        result_type: ResultType,
-        include_uncommitted: bool,
-        field_filter: Vec<String>,
-        query_facets: Vec<QueryFacet>,
-        facet_filter: Vec<FacetFilter>,
-        result_sort: Vec<ResultSort>,
-        query_rewriting: QueryRewriting,
-    ) -> ResultObject;
+    async fn search(&self, search_request: SearchRequest<'_>) -> SearchResult;
 }
 
 impl Search for IndexArc {
-    async fn search(
-        &self,
-        query_string: String,
-        query_vector: Option<Embedding>,
-        query_type_default: QueryType,
-        search_mode: SearchMode,
-        enable_empty_query: bool,
-        offset: usize,
-        length: usize,
-        result_type: ResultType,
-        include_uncommitted: bool,
-        field_filter: Vec<String>,
-        query_facets: Vec<QueryFacet>,
-        facet_filter: Vec<FacetFilter>,
-        result_sort: Vec<ResultSort>,
-        query_rewriting: QueryRewriting,
-    ) -> ResultObject {
+    async fn search(&self, search_request: SearchRequest<'_>) -> SearchResult {
+        let (precision, dimensions) = {
+            let index = self.read().await;
+            (index.vector_precision, index.vector_dimensions_original)
+        };
+
+        let query_string = search_request.query_string.to_string();
+        let query_vector = search_request
+            .query_vector
+            .and_then(|vector| vector.into_embedding(precision, dimensions));
+        let query_type_default = search_request.query_type_default.clone();
+        let search_mode = search_request.search_mode.clone();
+        let enable_empty_query = search_request.enable_empty_query;
+        let offset = search_request.offset;
+        let length = search_request.length;
+        let result_type = search_request.result_type.clone();
+        let include_uncommitted = search_request.include_uncommitted;
+        let query_facets = search_request.query_facets.clone();
+        let facet_filter = search_request.facet_filter.clone();
+        let result_sort = search_request.result_sort.clone();
+        let query_rewriting = search_request.query_rewriting.clone();
+
         let index_ref = self.read().await;
+
+        let field_filter = if index_ref.indexed_field_vec.len() < 2 {
+            Vec::new()
+        } else {
+            search_request.field_filter.clone()
+        };
+
         let original_query = query_string.clone();
 
         let (edit_distance_max, term_length_threshold, correct, complete, suggestion_length) =
@@ -1201,7 +1422,8 @@ impl Search for IndexArc {
             let mut previous_qac: Option<(String, Vec<Suggestion>)> = None;
             loop {
                 let shard = index_ref.shard_vec[0].read().await;
-                let query_terms = tokenizer_lite(&query_string, &index_ref.meta.tokenizer, &shard);
+                let query_terms =
+                    tokenizer_lite(&query_string, &index_ref.index_config.tokenizer, &shard);
                 drop(shard);
 
                 let qac = if !query_terms.is_empty() {
@@ -1396,7 +1618,7 @@ impl Search for IndexArc {
                 length: None,
             })
         {
-            let mut result_object = ResultObject {
+            let mut result_object = SearchResult {
                 original_query,
                 query: query_string.clone(),
                 ..Default::default()
@@ -1429,38 +1651,14 @@ impl Search for IndexArc {
             .await;
         }
 
-        if index_ref.shard_number == 1 && matches!(search_mode, SearchMode::Lexical) {
-            let mut result_object = index_ref.shard_vec[0]
-                .search_lexical_shard(
-                    query_string.clone(),
-                    query_type_default,
-                    enable_empty_query,
-                    offset,
-                    length,
-                    result_type,
-                    include_uncommitted,
-                    field_filter,
-                    query_facets,
-                    facet_filter,
-                    result_sort,
-                )
-                .await;
-            result_object.original_query = original_query;
-            result_object.query = query_string.clone();
-            if let Some(suggestions) = suggestions.as_ref() {
-                result_object.suggestions = suggestions.iter().map(|s| s.term.clone()).collect();
-            }
-            return result_object;
-        }
-
         let mut result_object_list = Vec::new();
         let shard_number = index_ref.shard_number;
         let aggregate_results = result_type != ResultType::Count;
 
-        let query_vector = if index_ref.is_vector_indexing {
+        let query_vector = if index_ref.is_vector_indexing && search_mode != SearchMode::Lexical {
             Some(if let Some(mut qv) = query_vector {
                 if index_ref.vector_similarity == VectorSimilarity::Cosine
-                    && matches!(index_ref.meta.inference, Inference::External { .. })
+                    && matches!(index_ref.index_config.inference, Inference::External { .. })
                     && let Embedding::F32(ref mut fvecs) = qv
                 {
                     if index_ref.is_simd {
@@ -1605,7 +1803,7 @@ impl Search for IndexArc {
                 }
             } else if let Some(embedding_model) = index_ref.embedding_model_option.as_ref() {
                 let fvecs = embedding_model
-                    .encode(&[query_string.to_string()])
+                    .encode(std::slice::from_ref(&query_string))
                     .remove(0);
                 if index_ref.quantization == Quantization::ScalarQuantizationI8
                     || index_ref.quantization == Quantization::TurboQuantI8
@@ -1625,125 +1823,81 @@ impl Search for IndexArc {
                     (Embedding::F32(fvecs), 0.0, 0.0, 0, 0)
                 }
             } else {
-                let result_object: ResultObject = Default::default();
+                println!(
+                    "No/invalid query_vector specified for vector search in external vector index"
+                );
+                let result_object: SearchResult = Default::default();
                 return result_object;
             })
         } else {
             None
         };
 
-        for shard in index_ref.shard_vec.iter() {
+        let spin_results = if index_ref.index_config.parallel_search == ParallelSearch::Adaptive {
+            search_shards_spin(
+                &index_ref,
+                &search_mode,
+                &query_string,
+                &query_vector,
+                &query_type_default,
+                enable_empty_query,
+                offset + length,
+                &result_type,
+                include_uncommitted,
+                &field_filter,
+                &query_facets,
+                &facet_filter,
+                &result_sort,
+                aggregate_results,
+                shard_number,
+            )
+        } else {
+            None
+        };
+
+        for shard in index_ref
+            .shard_vec
+            .iter()
+            .filter(|_| spin_results.is_none())
+        {
             let query_string_clone = query_string.clone();
             let query_vector_clone = query_vector.clone();
             let shard_clone = shard.clone();
             let query_type_clone = query_type_default.clone();
-            let query_mode_clone = search_mode.clone();
+            let search_mode_clone = search_mode.clone();
             let result_type_clone = result_type.clone();
             let field_filter_clone = field_filter.clone();
             let query_facets_clone = query_facets.clone();
             let facet_filter_clone = facet_filter.clone();
             let result_sort_clone = result_sort.clone();
-            let shard_id = shard.read().await.meta.id;
             let root_index = Arc::clone(self);
-
             result_object_list.push(INDEX_RUNTIME.handle().spawn(async move {
-                match query_mode_clone {
-                    SearchMode::Lexical => {
-                        let mut rlo_lexical = shard_clone
-                            .search_lexical_shard(
-                                query_string_clone,
-                                query_type_clone,
-                                enable_empty_query,
-                                0,
-                                offset + length,
-                                result_type_clone,
-                                include_uncommitted,
-                                field_filter_clone,
-                                query_facets_clone,
-                                facet_filter_clone,
-                                result_sort_clone,
-                            )
-                            .await;
-
-                        if aggregate_results {
-                            for result in rlo_lexical.results.iter_mut() {
-                                result.doc_id = (result.doc_id * shard_number) + shard_id as usize;
-                            }
-                        }
-                        (Some(rlo_lexical), None)
-                    }
-                    SearchMode::Vector {
-                        similarity_threshold,
-                        ann_mode: cluster_search,
-                    } => {
-                        let mut rlo_vector = shard_clone
-                            .search_vector_shard(
-                                &root_index,
-                                query_vector_clone,
-                                offset + length,
-                                include_uncommitted,
-                                similarity_threshold,
-                                cluster_search,
-                                field_filter_clone,
-                            )
-                            .await;
-
-                        if aggregate_results {
-                            for result in rlo_vector.results.iter_mut() {
-                                result.doc_id = (result.doc_id * shard_number) + shard_id as usize;
-                            }
-                        }
-                        (None, Some(rlo_vector))
-                    }
-                    SearchMode::Hybrid {
-                        similarity_threshold,
-                        ann_mode,
-                    } => {
-                        let mut rlo_lexical = shard_clone
-                            .search_lexical_shard(
-                                query_string_clone.clone(),
-                                query_type_clone,
-                                enable_empty_query,
-                                0,
-                                offset + length,
-                                result_type_clone,
-                                include_uncommitted,
-                                field_filter_clone.clone(),
-                                query_facets_clone,
-                                facet_filter_clone,
-                                result_sort_clone,
-                            )
-                            .await;
-
-                        if aggregate_results {
-                            for result in rlo_lexical.results.iter_mut() {
-                                result.doc_id = (result.doc_id * shard_number) + shard_id as usize;
-                            }
-                        }
-                        let mut rlo_vector = shard_clone
-                            .search_vector_shard(
-                                &root_index,
-                                query_vector_clone,
-                                offset + length,
-                                include_uncommitted,
-                                similarity_threshold,
-                                ann_mode,
-                                field_filter_clone,
-                            )
-                            .await;
-
-                        if aggregate_results {
-                            for result in rlo_vector.results.iter_mut() {
-                                result.doc_id = (result.doc_id * shard_number) + shard_id as usize;
-                            }
-                        }
-                        (Some(rlo_lexical), Some(rlo_vector))
-                    }
+                if include_uncommitted && !matches!(search_mode_clone, SearchMode::Lexical) {
+                    embed_uncommitted_vectors(&shard_clone, &root_index).await;
                 }
+                let shard_ref = shard_clone.read().await;
+                search_shard_locked(
+                    &shard_ref,
+                    &search_mode_clone,
+                    query_string_clone,
+                    query_vector_clone,
+                    query_type_clone,
+                    enable_empty_query,
+                    offset + length,
+                    result_type_clone,
+                    include_uncommitted,
+                    field_filter_clone,
+                    query_facets_clone,
+                    facet_filter_clone,
+                    result_sort_clone,
+                    aggregate_results,
+                    shard_number,
+                )
+                .await
             }));
         }
 
-        let mut result_object: ResultObject = Default::default();
+        let mut result_object: SearchResult = Default::default();
 
         let mut result_facets: AHashMap<String, (AHashMap<String, usize>, u32)> = AHashMap::new();
         if result_type != ResultType::Topk {
@@ -1873,73 +2027,120 @@ impl Search for IndexArc {
         let mut result_object_results_lexical: Vec<Result> = Vec::new();
         let mut result_object_results_vector: Vec<Result> = Vec::new();
 
-        for result_object_shard in result_object_list {
-            let mut rlo_shard_hybrid_options = result_object_shard.await.unwrap();
-
-            match search_mode {
-                SearchMode::Lexical => {
-                    let rlo_shard_lexical = rlo_shard_hybrid_options.0.as_mut().unwrap();
-                    if aggregate_results {
-                        result_object_results_lexical.append(&mut rlo_shard_lexical.results)
-                    };
-                    result_object.result_count_total += rlo_shard_lexical.result_count_total;
-                    if result_object.query_terms.is_empty() {
-                        result_object.query_terms = rlo_shard_lexical.query_terms.clone()
-                    };
+        let shard_results: Vec<(Option<SearchResult>, Option<SearchResult>)> = match spin_results {
+            Some(spin_results) => spin_results,
+            None => {
+                let mut shard_results = Vec::with_capacity(result_object_list.len());
+                for result_object_shard in result_object_list {
+                    shard_results.push(result_object_shard.await.unwrap());
                 }
-                SearchMode::Vector {
-                    similarity_threshold: _,
-                    ann_mode: _,
-                } => {
+                shard_results
+            }
+        };
+
+        match search_mode {
+            SearchMode::Lexical => {
+                if aggregate_results {
+                    result_object_results_lexical =
+                        Vec::with_capacity(search_request.length + search_request.length / 2);
+                }
+                for rlo_shard_hybrid_options in shard_results {
+                    if let Some(mut rlo_shard_lexical) = rlo_shard_hybrid_options.0 {
+                        result_object.count_total += rlo_shard_lexical.count_total;
+                        if result_object.query_terms.is_empty() {
+                            result_object.query_terms = rlo_shard_lexical.query_terms.clone()
+                        };
+
+                        if aggregate_results {
+                            result_object_results_lexical.append(&mut rlo_shard_lexical.results);
+                        }
+
+                        if !rlo_shard_lexical.facets.is_empty() {
+                            for facet in rlo_shard_lexical.facets.iter() {
+                                if let Some(existing) = result_facets.get_mut(facet.0) {
+                                    for (key, value) in facet.1.iter() {
+                                        *existing.0.entry(key.clone()).or_insert(0) += value;
+                                    }
+                                };
+                            }
+                        }
+                    }
+                }
+            }
+            SearchMode::Vector {
+                similarity_threshold: _,
+                ann_mode: _,
+            } => {
+                for mut rlo_shard_hybrid_options in shard_results {
                     let rlo_shard_vector = rlo_shard_hybrid_options.1.as_mut().unwrap();
                     if aggregate_results {
                         result_object_results_vector.append(&mut rlo_shard_vector.results)
                     };
                     result_object.observed_vector_count += rlo_shard_vector.observed_vector_count;
                     result_object.observed_cluster_count += rlo_shard_vector.observed_cluster_count;
-                    result_object.result_count_total += rlo_shard_vector.result_count_total;
+                    result_object.count_total += rlo_shard_vector.count_total;
                     if result_object.query_terms.is_empty() {
                         result_object.query_terms = query_string
                             .to_lowercase()
                             .split_whitespace()
-                            .map(|s| s.trim_matches(['\"', '+', '-']).to_string())
+                            .map(|s| s.trim_matches(['\"', '+', '-', '|']).to_string())
                             .filter(|s| !s.is_empty())
                             .collect::<Vec<String>>();
                     };
+
+                    if !rlo_shard_vector.facets.is_empty() {
+                        for facet in rlo_shard_vector.facets.iter() {
+                            if let Some(existing) = result_facets.get_mut(facet.0) {
+                                for (key, value) in facet.1.iter() {
+                                    *existing.0.entry(key.clone()).or_insert(0) += value;
+                                }
+                            };
+                        }
+                    }
                 }
-                SearchMode::Hybrid {
-                    similarity_threshold: _,
-                    ann_mode: _,
-                } => {
+            }
+            SearchMode::Hybrid {
+                similarity_threshold: _,
+                ann_mode: _,
+            } => {
+                for mut rlo_shard_hybrid_options in shard_results {
                     let rlo_shard_lexical = rlo_shard_hybrid_options.0.as_mut().unwrap();
                     let rlo_shard_vector = rlo_shard_hybrid_options.1.as_mut().unwrap();
                     if aggregate_results {
                         result_object_results_lexical.append(&mut rlo_shard_lexical.results);
                         result_object_results_vector.append(&mut rlo_shard_vector.results);
                     }
-                    result_object.result_count_total += rlo_shard_lexical
-                        .result_count_total
-                        .max(rlo_shard_vector.result_count_total);
+                    result_object.count_total += rlo_shard_lexical
+                        .count_total
+                        .max(rlo_shard_vector.count_total);
                     result_object.observed_vector_count += rlo_shard_vector.observed_vector_count;
                     result_object.observed_cluster_count += rlo_shard_vector.observed_cluster_count;
                     if result_object.query_terms.is_empty() {
                         result_object.query_terms = rlo_shard_lexical.query_terms.clone()
                     };
-                }
-            };
 
-            if let Some(rlo_shard_lexical) = rlo_shard_hybrid_options.0
-                && !rlo_shard_lexical.facets.is_empty()
-            {
-                for facet in rlo_shard_lexical.facets.iter() {
-                    if let Some(existing) = result_facets.get_mut(facet.0) {
-                        for (key, value) in facet.1.iter() {
-                            *existing.0.entry(key.clone()).or_insert(0) += value;
+                    if !rlo_shard_lexical.facets.is_empty() {
+                        for facet in rlo_shard_lexical.facets.iter() {
+                            if let Some(existing) = result_facets.get_mut(facet.0) {
+                                for (key, value) in facet.1.iter() {
+                                    *existing.0.entry(key.clone()).or_insert(0) += value;
+                                }
+                            };
                         }
-                    };
+                    }
+
+                    if !rlo_shard_vector.facets.is_empty() {
+                        for facet in rlo_shard_vector.facets.iter() {
+                            if let Some(existing) = result_facets.get_mut(facet.0) {
+                                for (key, value) in facet.1.iter() {
+                                    *existing.0.entry(key.clone()).or_insert(0) += value;
+                                }
+                            };
+                        }
+                    }
                 }
             }
-        }
+        };
 
         if aggregate_results {
             match search_mode {
@@ -1977,7 +2178,6 @@ impl Search for IndexArc {
                             Result {
                                 doc_id: result.doc_id,
                                 score: 1.0 / (k + i as f32),
-
                                 #[cfg(feature = "vb")]
                                 lexical_score: result.score,
                                 #[cfg(feature = "vb")]
@@ -1998,6 +2198,7 @@ impl Search for IndexArc {
                             .entry(result.doc_id)
                             .and_modify(|e| {
                                 e.score += rrf_score;
+
                                 e.field_id = result.field_id;
                                 e.chunk_id = result.chunk_id;
                                 e.level_id = result.level_id;
@@ -2101,9 +2302,19 @@ impl Search for IndexArc {
                         .results
                         .sort_by_key(|b| cmp::Reverse(b.doc_id));
                 } else {
+                    if result_object.results.len() > search_request.offset + search_request.length {
+                        result_object.results.select_nth_unstable_by(
+                            search_request.offset + search_request.length - 1,
+                            |a, b| b.score.partial_cmp(&a.score).unwrap(),
+                        );
+                        result_object
+                            .results
+                            .truncate(search_request.offset + search_request.length);
+                    }
+
                     result_object
                         .results
-                        .sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap());
+                        .sort_unstable_by(|a, b| b.score.partial_cmp(&a.score).unwrap());
                 }
             }
 
@@ -2118,14 +2329,60 @@ impl Search for IndexArc {
             if result_object.results.len() > length {
                 result_object.results.truncate(length);
             }
+            result_object.offset = search_request.offset;
+            result_object.length = search_request.length;
+            result_object.count = result_object.results.len();
 
-            result_object.result_count = result_object.results.len();
+            if result_type == ResultType::Topk {
+                result_object.count_total = result_object.count;
+            }
         }
 
         result_object.original_query = original_query;
         result_object.query = query_string.clone();
         if let Some(suggestions) = suggestions {
             result_object.suggestions = suggestions.into_iter().map(|s| s.term.clone()).collect();
+        }
+
+        if let Some(return_documents_option) = &search_request.return_documents {
+            let mut documents: Vec<Document> = Vec::new();
+
+            let return_fields_filter = HashSet::from_iter(return_documents_option.fields.clone());
+            let highlighter_option = if return_documents_option.highlights.is_empty() {
+                None
+            } else {
+                Some(
+                    highlighter(
+                        self,
+                        return_documents_option.highlights.clone(),
+                        result_object.query_terms.clone(),
+                    )
+                    .await,
+                )
+            };
+
+            for result in result_object.results.iter() {
+                let mut doc = if !index_ref.stored_field_names.is_empty()
+                    && let Ok(doc) = index_ref
+                        .get_document(
+                            result.doc_id,
+                            search_request.include_uncommitted,
+                            &highlighter_option,
+                            &return_fields_filter,
+                            &return_documents_option.distance_fields,
+                        )
+                        .await
+                {
+                    doc
+                } else {
+                    Document::new()
+                };
+
+                doc.insert("_id".to_string(), result.doc_id.into());
+                doc.insert("_score".to_string(), result.score.into());
+                documents.push(doc);
+            }
+            result_object.documents = documents;
         }
 
         result_object
@@ -2154,7 +2411,6 @@ pub(crate) fn binary_search(
             cmp::Ordering::Greater => right = mid - 1,
         }
     }
-
     -1
 }
 
@@ -2323,7 +2579,6 @@ pub(crate) fn decode_posting_list_object(
 
             let max_docid = read_u16(byte_array, key_address + 10);
             let max_p_docid = read_u16(byte_array, key_address + 12);
-
             match shard.key_head_size {
                 20 => {}
                 22 => {
@@ -2426,6 +2681,677 @@ pub(crate) fn decode_posting_list_object(
     }
 }
 
+pub(crate) fn set_facet_filter_sparse(
+    shard_ref: &Shard,
+    facet_filter: &[FacetFilter],
+) -> Vec<FilterSparse> {
+    let mut facet_filter_sparse: Vec<FilterSparse> = Vec::new();
+    if !facet_filter.is_empty() {
+        facet_filter_sparse = vec![FilterSparse::None; shard_ref.facets.len()];
+        for facet_filter_item in facet_filter.iter() {
+            match &facet_filter_item {
+                FacetFilter::U8 { field, filter } => {
+                    if let Some(idx) = shard_ref.facets_map.get(field)
+                        && shard_ref.facets[*idx].field_type == FieldType::U8
+                    {
+                        facet_filter_sparse[*idx] = FilterSparse::U8(filter.clone())
+                    }
+                }
+                FacetFilter::U16 { field, filter } => {
+                    if let Some(idx) = shard_ref.facets_map.get(field)
+                        && shard_ref.facets[*idx].field_type == FieldType::U16
+                    {
+                        facet_filter_sparse[*idx] = FilterSparse::U16(filter.clone())
+                    }
+                }
+                FacetFilter::U32 { field, filter } => {
+                    if let Some(idx) = shard_ref.facets_map.get(field)
+                        && shard_ref.facets[*idx].field_type == FieldType::U32
+                    {
+                        facet_filter_sparse[*idx] = FilterSparse::U32(filter.clone())
+                    }
+                }
+                FacetFilter::U64 { field, filter } => {
+                    if let Some(idx) = shard_ref.facets_map.get(field)
+                        && shard_ref.facets[*idx].field_type == FieldType::U64
+                    {
+                        facet_filter_sparse[*idx] = FilterSparse::U64(filter.clone())
+                    }
+                }
+                FacetFilter::I8 { field, filter } => {
+                    if let Some(idx) = shard_ref.facets_map.get(field)
+                        && shard_ref.facets[*idx].field_type == FieldType::I8
+                    {
+                        facet_filter_sparse[*idx] = FilterSparse::I8(filter.clone())
+                    }
+                }
+                FacetFilter::I16 { field, filter } => {
+                    if let Some(idx) = shard_ref.facets_map.get(field)
+                        && shard_ref.facets[*idx].field_type == FieldType::I16
+                    {
+                        facet_filter_sparse[*idx] = FilterSparse::I16(filter.clone())
+                    }
+                }
+                FacetFilter::I32 { field, filter } => {
+                    if let Some(idx) = shard_ref.facets_map.get(field)
+                        && shard_ref.facets[*idx].field_type == FieldType::I32
+                    {
+                        facet_filter_sparse[*idx] = FilterSparse::I32(filter.clone())
+                    }
+                }
+                FacetFilter::I64 { field, filter } => {
+                    if let Some(idx) = shard_ref.facets_map.get(field)
+                        && shard_ref.facets[*idx].field_type == FieldType::I64
+                    {
+                        facet_filter_sparse[*idx] = FilterSparse::I64(filter.clone())
+                    }
+                }
+                FacetFilter::Timestamp { field, filter } => {
+                    if let Some(idx) = shard_ref.facets_map.get(field)
+                        && shard_ref.facets[*idx].field_type == FieldType::Timestamp
+                    {
+                        facet_filter_sparse[*idx] = FilterSparse::Timestamp(filter.clone())
+                    }
+                }
+                FacetFilter::F32 { field, filter } => {
+                    if let Some(idx) = shard_ref.facets_map.get(field)
+                        && shard_ref.facets[*idx].field_type == FieldType::F32
+                    {
+                        facet_filter_sparse[*idx] = FilterSparse::F32(filter.clone())
+                    }
+                }
+                FacetFilter::F64 { field, filter } => {
+                    if let Some(idx) = shard_ref.facets_map.get(field)
+                        && shard_ref.facets[*idx].field_type == FieldType::F64
+                    {
+                        facet_filter_sparse[*idx] = FilterSparse::F64(filter.clone())
+                    }
+                }
+
+                FacetFilter::String16 { field, filter } => {
+                    if let Some(idx) = shard_ref.facets_map.get(field) {
+                        let facet = &shard_ref.facets[*idx];
+                        if shard_ref.facets[*idx].field_type == FieldType::String16 {
+                            let mut string_id_vec = Vec::new();
+                            for value in filter.iter() {
+                                let key = [value.clone()];
+                                if let Some(facet_value_id) = facet.values.get_index_of(&key[0]) {
+                                    string_id_vec.push(facet_value_id as u16);
+                                }
+                            }
+                            facet_filter_sparse[*idx] = FilterSparse::String16(string_id_vec);
+                        }
+                    }
+                }
+
+                FacetFilter::StringSet16 { field, filter } => {
+                    if let Some(idx) = shard_ref.facets_map.get(field) {
+                        let facet = &shard_ref.facets[*idx];
+                        if shard_ref.facets[*idx].field_type == FieldType::StringSet16 {
+                            let mut string_id_vec = Vec::new();
+                            for value in filter.iter() {
+                                let key = [value.clone()];
+                                if let Some(facet_value_id) =
+                                    facet.values.get_index_of(&key.join("_"))
+                                {
+                                    string_id_vec.push(facet_value_id as u16);
+                                }
+                                if let Some(facet_value_ids) = shard_ref
+                                    .string_set_to_single_term_id_vec[*idx]
+                                    .get(&value.clone())
+                                {
+                                    for code in facet_value_ids.iter() {
+                                        string_id_vec.push(*code as u16);
+                                    }
+                                }
+                            }
+                            facet_filter_sparse[*idx] = FilterSparse::String16(string_id_vec);
+                        }
+                    }
+                }
+
+                FacetFilter::String32 { field, filter } => {
+                    if let Some(idx) = shard_ref.facets_map.get(field) {
+                        let facet = &shard_ref.facets[*idx];
+
+                        if shard_ref.facets[*idx].field_type == FieldType::String32 {
+                            let mut string_id_vec = Vec::new();
+                            for value in filter.iter() {
+                                let key = [value.clone()];
+                                if let Some(facet_value_id) = facet.values.get_index_of(&key[0]) {
+                                    string_id_vec.push(facet_value_id as u32);
+                                }
+                            }
+                            facet_filter_sparse[*idx] = FilterSparse::String32(string_id_vec);
+                        }
+                    }
+                }
+
+                FacetFilter::StringSet32 { field, filter } => {
+                    if let Some(idx) = shard_ref.facets_map.get(field) {
+                        let facet = &shard_ref.facets[*idx];
+                        if shard_ref.facets[*idx].field_type == FieldType::StringSet32 {
+                            let mut string_id_vec = Vec::new();
+                            for value in filter.iter() {
+                                let key = [value.clone()];
+                                if let Some(facet_value_id) =
+                                    facet.values.get_index_of(&key.join("_"))
+                                {
+                                    string_id_vec.push(facet_value_id as u32);
+                                }
+                                if let Some(facet_value_ids) = shard_ref
+                                    .string_set_to_single_term_id_vec[*idx]
+                                    .get(&value.clone())
+                                {
+                                    for code in facet_value_ids.iter() {
+                                        string_id_vec.push(*code);
+                                    }
+                                }
+                            }
+                            facet_filter_sparse[*idx] = FilterSparse::String32(string_id_vec);
+                        }
+                    }
+                }
+
+                FacetFilter::Point { field, filter } => {
+                    if let Some(idx) = shard_ref.facets_map.get(field)
+                        && shard_ref.facets[*idx].field_type == FieldType::Point
+                    {
+                        facet_filter_sparse[*idx] = FilterSparse::Point(
+                            filter.0.clone(),
+                            filter.1.clone(),
+                            filter.2.clone(),
+                            point_distance_to_morton_ranges(&filter.0, filter.1.end, &filter.2),
+                        );
+                    }
+                }
+            }
+        }
+    }
+    facet_filter_sparse
+}
+
+pub(crate) fn set_query_facets(
+    shard_ref: &Shard,
+    search_result: &mut SearchResultObject,
+    query_facets: &[QueryFacet],
+) -> bool {
+    let mut is_range_facet = false;
+    if !query_facets.is_empty() {
+        search_result.query_facets = vec![ResultFacet::default(); shard_ref.facets.len()];
+        for query_facet in query_facets.iter() {
+            match &query_facet {
+                QueryFacet::U8 {
+                    field,
+                    range_type,
+                    ranges,
+                } => {
+                    if let Some(idx) = shard_ref.facets_map.get(field)
+                        && shard_ref.facets[*idx].field_type == FieldType::U8
+                        && !ranges.is_empty()
+                    {
+                        is_range_facet = true;
+                        search_result.query_facets[*idx] = ResultFacet {
+                            field: field.clone(),
+                            length: u16::MAX as u32,
+                            ranges: Ranges::U8(range_type.clone(), ranges.clone()),
+                            ..Default::default()
+                        };
+                    }
+                }
+                QueryFacet::U16 {
+                    field,
+                    range_type,
+                    ranges,
+                } => {
+                    if let Some(idx) = shard_ref.facets_map.get(field)
+                        && shard_ref.facets[*idx].field_type == FieldType::U16
+                        && !ranges.is_empty()
+                    {
+                        is_range_facet = true;
+                        search_result.query_facets[*idx] = ResultFacet {
+                            field: field.clone(),
+                            length: u16::MAX as u32,
+                            ranges: Ranges::U16(range_type.clone(), ranges.clone()),
+                            ..Default::default()
+                        };
+                    }
+                }
+                QueryFacet::U32 {
+                    field,
+                    range_type,
+                    ranges,
+                } => {
+                    if let Some(idx) = shard_ref.facets_map.get(field)
+                        && shard_ref.facets[*idx].field_type == FieldType::U32
+                        && !ranges.is_empty()
+                    {
+                        is_range_facet = true;
+                        search_result.query_facets[*idx] = ResultFacet {
+                            field: field.clone(),
+                            length: u16::MAX as u32,
+                            ranges: Ranges::U32(range_type.clone(), ranges.clone()),
+                            ..Default::default()
+                        };
+                    }
+                }
+                QueryFacet::U64 {
+                    field,
+                    range_type,
+                    ranges,
+                } => {
+                    if let Some(idx) = shard_ref.facets_map.get(field)
+                        && shard_ref.facets[*idx].field_type == FieldType::U64
+                        && !ranges.is_empty()
+                    {
+                        is_range_facet = true;
+                        search_result.query_facets[*idx] = ResultFacet {
+                            field: field.clone(),
+                            length: u16::MAX as u32,
+                            ranges: Ranges::U64(range_type.clone(), ranges.clone()),
+                            ..Default::default()
+                        };
+                    }
+                }
+                QueryFacet::I8 {
+                    field,
+                    range_type,
+                    ranges,
+                } => {
+                    if let Some(idx) = shard_ref.facets_map.get(field)
+                        && shard_ref.facets[*idx].field_type == FieldType::I8
+                        && !ranges.is_empty()
+                    {
+                        is_range_facet = true;
+                        search_result.query_facets[*idx] = ResultFacet {
+                            field: field.clone(),
+                            length: u16::MAX as u32,
+                            ranges: Ranges::I8(range_type.clone(), ranges.clone()),
+                            ..Default::default()
+                        };
+                    }
+                }
+                QueryFacet::I16 {
+                    field,
+                    range_type,
+                    ranges,
+                } => {
+                    if let Some(idx) = shard_ref.facets_map.get(field)
+                        && shard_ref.facets[*idx].field_type == FieldType::I16
+                        && !ranges.is_empty()
+                    {
+                        is_range_facet = true;
+                        search_result.query_facets[*idx] = ResultFacet {
+                            field: field.clone(),
+                            length: u16::MAX as u32,
+                            ranges: Ranges::I16(range_type.clone(), ranges.clone()),
+                            ..Default::default()
+                        };
+                    }
+                }
+                QueryFacet::I32 {
+                    field,
+                    range_type,
+                    ranges,
+                } => {
+                    if let Some(idx) = shard_ref.facets_map.get(field)
+                        && shard_ref.facets[*idx].field_type == FieldType::I32
+                        && !ranges.is_empty()
+                    {
+                        is_range_facet = true;
+                        search_result.query_facets[*idx] = ResultFacet {
+                            field: field.clone(),
+                            length: u16::MAX as u32,
+                            ranges: Ranges::I32(range_type.clone(), ranges.clone()),
+                            ..Default::default()
+                        };
+                    }
+                }
+                QueryFacet::I64 {
+                    field,
+                    range_type,
+                    ranges,
+                } => {
+                    if let Some(idx) = shard_ref.facets_map.get(field)
+                        && shard_ref.facets[*idx].field_type == FieldType::I64
+                        && !ranges.is_empty()
+                    {
+                        is_range_facet = true;
+                        search_result.query_facets[*idx] = ResultFacet {
+                            field: field.clone(),
+                            length: u16::MAX as u32,
+                            ranges: Ranges::I64(range_type.clone(), ranges.clone()),
+                            ..Default::default()
+                        };
+                    }
+                }
+                QueryFacet::Timestamp {
+                    field,
+                    range_type,
+                    ranges,
+                } => {
+                    if let Some(idx) = shard_ref.facets_map.get(field)
+                        && shard_ref.facets[*idx].field_type == FieldType::Timestamp
+                        && !ranges.is_empty()
+                    {
+                        is_range_facet = true;
+                        search_result.query_facets[*idx] = ResultFacet {
+                            field: field.clone(),
+                            length: u16::MAX as u32,
+                            ranges: Ranges::Timestamp(range_type.clone(), ranges.clone()),
+                            ..Default::default()
+                        };
+                    }
+                }
+                QueryFacet::F32 {
+                    field,
+                    range_type,
+                    ranges,
+                } => {
+                    if let Some(idx) = shard_ref.facets_map.get(field)
+                        && shard_ref.facets[*idx].field_type == FieldType::F32
+                        && !ranges.is_empty()
+                    {
+                        is_range_facet = true;
+                        search_result.query_facets[*idx] = ResultFacet {
+                            field: field.clone(),
+                            length: u16::MAX as u32,
+                            ranges: Ranges::F32(range_type.clone(), ranges.clone()),
+                            ..Default::default()
+                        };
+                    }
+                }
+                QueryFacet::F64 {
+                    field,
+                    range_type,
+                    ranges,
+                } => {
+                    if let Some(idx) = shard_ref.facets_map.get(field)
+                        && shard_ref.facets[*idx].field_type == FieldType::F64
+                        && !ranges.is_empty()
+                    {
+                        is_range_facet = true;
+                        search_result.query_facets[*idx] = ResultFacet {
+                            field: field.clone(),
+                            length: u16::MAX as u32,
+                            ranges: Ranges::F64(range_type.clone(), ranges.clone()),
+                            ..Default::default()
+                        };
+                    }
+                }
+                QueryFacet::String16 {
+                    field,
+                    prefix,
+                    length,
+                } => {
+                    if let Some(idx) = shard_ref.facets_map.get(field)
+                        && shard_ref.facets[*idx].field_type == FieldType::String16
+                    {
+                        search_result.query_facets[*idx] = ResultFacet {
+                            field: field.clone(),
+                            prefix: prefix.clone(),
+                            length: *length as u32,
+                            ..Default::default()
+                        }
+                    }
+                }
+                QueryFacet::StringSet16 {
+                    field,
+                    prefix,
+                    length,
+                } => {
+                    if let Some(idx) = shard_ref.facets_map.get(field)
+                        && shard_ref.facets[*idx].field_type == FieldType::StringSet16
+                    {
+                        search_result.query_facets[*idx] = ResultFacet {
+                            field: field.clone(),
+                            prefix: prefix.clone(),
+                            length: *length as u32,
+                            ..Default::default()
+                        }
+                    }
+                }
+
+                QueryFacet::String32 {
+                    field,
+                    prefix,
+                    length,
+                } => {
+                    if let Some(idx) = shard_ref.facets_map.get(field)
+                        && shard_ref.facets[*idx].field_type == FieldType::String32
+                    {
+                        search_result.query_facets[*idx] = ResultFacet {
+                            field: field.clone(),
+                            prefix: prefix.clone(),
+                            length: *length,
+                            ..Default::default()
+                        }
+                    }
+                }
+                QueryFacet::StringSet32 {
+                    field,
+                    prefix,
+                    length,
+                } => {
+                    if let Some(idx) = shard_ref.facets_map.get(field)
+                        && shard_ref.facets[*idx].field_type == FieldType::StringSet32
+                    {
+                        search_result.query_facets[*idx] = ResultFacet {
+                            field: field.clone(),
+                            prefix: prefix.clone(),
+                            length: *length,
+                            ..Default::default()
+                        }
+                    }
+                }
+
+                QueryFacet::Point {
+                    field,
+                    range_type,
+                    ranges,
+                    base,
+                    unit,
+                } => {
+                    if let Some(idx) = shard_ref.facets_map.get(field)
+                        && shard_ref.facets[*idx].field_type == FieldType::Point
+                        && !ranges.is_empty()
+                    {
+                        is_range_facet = true;
+                        search_result.query_facets[*idx] = ResultFacet {
+                            field: field.clone(),
+                            length: u16::MAX as u32,
+                            ranges: Ranges::Point(
+                                range_type.clone(),
+                                ranges.clone(),
+                                base.clone(),
+                                unit.clone(),
+                            ),
+                            ..Default::default()
+                        };
+                    }
+                }
+
+                QueryFacet::None => {}
+            };
+        }
+    }
+    is_range_facet
+}
+
+pub(crate) fn get_query_facets(
+    shard_ref: &Shard,
+    search_result: &mut SearchResultObject,
+    query_string: &str,
+    enable_empty_query: bool,
+    query_facets: Vec<QueryFacet>,
+    result_object: &mut SearchResult,
+    facet_cap: u32,
+) {
+    if !search_result.query_facets.is_empty() {
+        result_object.facets = if query_string.is_empty() && !enable_empty_query {
+            shard_ref
+                .get_index_string_facets_shard(query_facets)
+                .unwrap_or_default()
+        } else {
+            let mut facets: AHashMap<String, Facet> = AHashMap::new();
+            for (i, facet) in search_result.query_facets.iter_mut().enumerate() {
+                if facet.length == 0 || facet.values.is_empty() {
+                    continue;
+                }
+
+                let v = if facet.ranges == Ranges::None {
+                    if shard_ref.facets[i].values.is_empty() {
+                        continue;
+                    }
+                    if shard_ref.facets[i].field_type == FieldType::StringSet16
+                        || shard_ref.facets[i].field_type == FieldType::StringSet32
+                    {
+                        let mut hash_map: AHashMap<String, usize> = AHashMap::new();
+                        for value in facet.values.iter() {
+                            let value2 = shard_ref.facets[i]
+                                .values
+                                .get_index(*value.0 as usize)
+                                .unwrap();
+
+                            for term in value2.1.0.iter() {
+                                *hash_map.entry(term.clone()).or_insert(0) += value.1;
+                            }
+                        }
+
+                        hash_map
+                            .iter()
+                            .sorted_unstable_by(|a, b| b.1.cmp(a.1))
+                            .map(|(a, c)| (a.clone(), *c))
+                            .filter(|(a, _c)| {
+                                facet.prefix.is_empty() || a.starts_with(&facet.prefix)
+                            })
+                            .take(facet.length.max(facet_cap) as usize)
+                            .collect::<Vec<_>>()
+                    } else {
+                        facet
+                            .values
+                            .iter()
+                            .sorted_unstable_by(|a, b| b.1.cmp(a.1))
+                            .map(|(a, c)| {
+                                (
+                                    shard_ref.facets[i]
+                                        .values
+                                        .get_index(*a as usize)
+                                        .unwrap()
+                                        .0
+                                        .clone(),
+                                    *c,
+                                )
+                            })
+                            .filter(|(a, _c)| {
+                                facet.prefix.is_empty() || a.starts_with(&facet.prefix)
+                            })
+                            .take(facet.length.max(facet_cap) as usize)
+                            .collect::<Vec<_>>()
+                    }
+                } else {
+                    let range_type = match &facet.ranges {
+                        Ranges::U8(range_type, _ranges) => range_type.clone(),
+                        Ranges::U16(range_type, _ranges) => range_type.clone(),
+                        Ranges::U32(range_type, _ranges) => range_type.clone(),
+                        Ranges::U64(range_type, _ranges) => range_type.clone(),
+                        Ranges::I8(range_type, _ranges) => range_type.clone(),
+                        Ranges::I16(range_type, _ranges) => range_type.clone(),
+                        Ranges::I32(range_type, _ranges) => range_type.clone(),
+                        Ranges::I64(range_type, _ranges) => range_type.clone(),
+                        Ranges::Timestamp(range_type, _ranges) => range_type.clone(),
+                        Ranges::F32(range_type, _ranges) => range_type.clone(),
+                        Ranges::F64(range_type, _ranges) => range_type.clone(),
+                        Ranges::Point(range_type, _ranges, _base, _unit) => range_type.clone(),
+                        _ => RangeType::CountWithinRange,
+                    };
+
+                    match range_type {
+                        RangeType::CountAboveRange => {
+                            let mut sum = 0usize;
+                            for value in facet
+                                .values
+                                .iter_mut()
+                                .sorted_unstable_by(|a, b| b.0.cmp(a.0))
+                            {
+                                sum += *value.1;
+                                *value.1 = sum;
+                            }
+                        }
+                        RangeType::CountBelowRange => {
+                            let mut sum = 0usize;
+                            for value in facet
+                                .values
+                                .iter_mut()
+                                .sorted_unstable_by(|a, b| a.0.cmp(b.0))
+                            {
+                                sum += *value.1;
+                                *value.1 = sum;
+                            }
+                        }
+                        RangeType::CountWithinRange => {}
+                    }
+
+                    facet
+                        .values
+                        .iter()
+                        .sorted_unstable_by(|a, b| a.0.cmp(b.0))
+                        .filter_map(|(a, c)| {
+                            let range_index = *a as usize;
+                            let label = match &facet.ranges {
+                                Ranges::U8(_range_type, ranges) => {
+                                    ranges.get(range_index).map(|value| value.0.clone())
+                                }
+                                Ranges::U16(_range_type, ranges) => {
+                                    ranges.get(range_index).map(|value| value.0.clone())
+                                }
+                                Ranges::U32(_range_type, ranges) => {
+                                    ranges.get(range_index).map(|value| value.0.clone())
+                                }
+                                Ranges::U64(_range_type, ranges) => {
+                                    ranges.get(range_index).map(|value| value.0.clone())
+                                }
+                                Ranges::I8(_range_type, ranges) => {
+                                    ranges.get(range_index).map(|value| value.0.clone())
+                                }
+                                Ranges::I16(_range_type, ranges) => {
+                                    ranges.get(range_index).map(|value| value.0.clone())
+                                }
+                                Ranges::I32(_range_type, ranges) => {
+                                    ranges.get(range_index).map(|value| value.0.clone())
+                                }
+                                Ranges::I64(_range_type, ranges) => {
+                                    ranges.get(range_index).map(|value| value.0.clone())
+                                }
+                                Ranges::Timestamp(_range_type, ranges) => {
+                                    ranges.get(range_index).map(|value| value.0.clone())
+                                }
+                                Ranges::F32(_range_type, ranges) => {
+                                    ranges.get(range_index).map(|value| value.0.clone())
+                                }
+                                Ranges::F64(_range_type, ranges) => {
+                                    ranges.get(range_index).map(|value| value.0.clone())
+                                }
+                                Ranges::Point(_range_type, ranges, _base, _unit) => {
+                                    ranges.get(range_index).map(|value| value.0.clone())
+                                }
+                                _ => return None,
+                            }?;
+
+                            Some((label, *c))
+                        })
+                        .filter(|(a, _c)| facet.prefix.is_empty() || a.starts_with(&facet.prefix))
+                        .collect::<Vec<_>>()
+                };
+                if !v.is_empty() {
+                    facets.insert(facet.field.clone(), v);
+                }
+            }
+            facets
+        };
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 #[allow(async_fn_in_trait)]
 pub(crate) trait SearchLexicalShard {
@@ -2442,7 +3368,7 @@ pub(crate) trait SearchLexicalShard {
         query_facets: Vec<QueryFacet>,
         facet_filter: Vec<FacetFilter>,
         result_sort: Vec<ResultSort>,
-    ) -> ResultObject;
+    ) -> SearchResult;
 }
 
 impl SearchLexicalShard for ShardArc {
@@ -2459,20 +3385,51 @@ impl SearchLexicalShard for ShardArc {
         query_facets: Vec<QueryFacet>,
         facet_filter: Vec<FacetFilter>,
         result_sort: Vec<ResultSort>,
-    ) -> ResultObject {
-        let mut result_object: ResultObject = Default::default();
+    ) -> SearchResult {
         let shard_ref = self.read().await;
+        shard_ref
+            .search_lexical_shard_locked(
+                query_string,
+                query_type_default,
+                enable_empty_query,
+                offset,
+                length,
+                result_type,
+                include_uncommitted,
+                field_filter,
+                query_facets,
+                facet_filter,
+                result_sort,
+            )
+            .await
+    }
+}
+
+impl Shard {
+    /// Lexical search within one shard that is already read-locked by the caller.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn search_lexical_shard_locked(
+        &self,
+        query_string: String,
+        query_type_default: QueryType,
+        enable_empty_query: bool,
+        offset: usize,
+        length: usize,
+        result_type: ResultType,
+        include_uncommitted: bool,
+        field_filter: Vec<String>,
+        query_facets: Vec<QueryFacet>,
+        facet_filter: Vec<FacetFilter>,
+        result_sort: Vec<ResultSort>,
+    ) -> SearchResult {
+        let shard_ref = self;
+        let mut result_object: SearchResult = Default::default();
         if !shard_ref.is_lexical_indexing {
             return result_object;
         }
 
         let mut query_type_mut = query_type_default;
-        let facet_cap = if shard_ref.shard_number == 1 {
-            0
-        } else {
-            u32::MAX
-        };
-
+        let facet_cap = u32::MAX;
         let mut result_type = result_type;
         if length == 0 && result_type != ResultType::Count {
             if result_type == ResultType::Topk {
@@ -2484,7 +3441,6 @@ impl SearchLexicalShard for ShardArc {
         if shard_ref.segments_index.is_empty() {
             return result_object;
         }
-
         let mut field_filter_set: AHashSet<u16> = AHashSet::new();
         for item in field_filter.iter() {
             match shard_ref.schema_map.get(item) {
@@ -2534,10 +3490,10 @@ impl SearchLexicalShard for ShardArc {
         } else {
             0
         };
-        let mut search_result = SearchResult {
+        let mut search_result = SearchResultObject {
             topk_candidates: MinHeap::new(
                 heap_size,
-                &shard_ref,
+                shard_ref,
                 query_string.is_empty(),
                 &result_sort_index,
             ),
@@ -2545,479 +3501,9 @@ impl SearchLexicalShard for ShardArc {
             skip_facet_count: false,
         };
 
-        let mut facet_filter_sparse: Vec<FilterSparse> = Vec::new();
-        if !facet_filter.is_empty() {
-            facet_filter_sparse = vec![FilterSparse::None; shard_ref.facets.len()];
-            for facet_filter_item in facet_filter.iter() {
-                match &facet_filter_item {
-                    FacetFilter::U8 { field, filter } => {
-                        if let Some(idx) = shard_ref.facets_map.get(field)
-                            && shard_ref.facets[*idx].field_type == FieldType::U8
-                        {
-                            facet_filter_sparse[*idx] = FilterSparse::U8(filter.clone())
-                        }
-                    }
-                    FacetFilter::U16 { field, filter } => {
-                        if let Some(idx) = shard_ref.facets_map.get(field)
-                            && shard_ref.facets[*idx].field_type == FieldType::U16
-                        {
-                            facet_filter_sparse[*idx] = FilterSparse::U16(filter.clone())
-                        }
-                    }
-                    FacetFilter::U32 { field, filter } => {
-                        if let Some(idx) = shard_ref.facets_map.get(field)
-                            && shard_ref.facets[*idx].field_type == FieldType::U32
-                        {
-                            facet_filter_sparse[*idx] = FilterSparse::U32(filter.clone())
-                        }
-                    }
-                    FacetFilter::U64 { field, filter } => {
-                        if let Some(idx) = shard_ref.facets_map.get(field)
-                            && shard_ref.facets[*idx].field_type == FieldType::U64
-                        {
-                            facet_filter_sparse[*idx] = FilterSparse::U64(filter.clone())
-                        }
-                    }
-                    FacetFilter::I8 { field, filter } => {
-                        if let Some(idx) = shard_ref.facets_map.get(field)
-                            && shard_ref.facets[*idx].field_type == FieldType::I8
-                        {
-                            facet_filter_sparse[*idx] = FilterSparse::I8(filter.clone())
-                        }
-                    }
-                    FacetFilter::I16 { field, filter } => {
-                        if let Some(idx) = shard_ref.facets_map.get(field)
-                            && shard_ref.facets[*idx].field_type == FieldType::I16
-                        {
-                            facet_filter_sparse[*idx] = FilterSparse::I16(filter.clone())
-                        }
-                    }
-                    FacetFilter::I32 { field, filter } => {
-                        if let Some(idx) = shard_ref.facets_map.get(field)
-                            && shard_ref.facets[*idx].field_type == FieldType::I32
-                        {
-                            facet_filter_sparse[*idx] = FilterSparse::I32(filter.clone())
-                        }
-                    }
-                    FacetFilter::I64 { field, filter } => {
-                        if let Some(idx) = shard_ref.facets_map.get(field)
-                            && shard_ref.facets[*idx].field_type == FieldType::I64
-                        {
-                            facet_filter_sparse[*idx] = FilterSparse::I64(filter.clone())
-                        }
-                    }
-                    FacetFilter::Timestamp { field, filter } => {
-                        if let Some(idx) = shard_ref.facets_map.get(field)
-                            && shard_ref.facets[*idx].field_type == FieldType::Timestamp
-                        {
-                            facet_filter_sparse[*idx] = FilterSparse::Timestamp(filter.clone())
-                        }
-                    }
-                    FacetFilter::F32 { field, filter } => {
-                        if let Some(idx) = shard_ref.facets_map.get(field)
-                            && shard_ref.facets[*idx].field_type == FieldType::F32
-                        {
-                            facet_filter_sparse[*idx] = FilterSparse::F32(filter.clone())
-                        }
-                    }
-                    FacetFilter::F64 { field, filter } => {
-                        if let Some(idx) = shard_ref.facets_map.get(field)
-                            && shard_ref.facets[*idx].field_type == FieldType::F64
-                        {
-                            facet_filter_sparse[*idx] = FilterSparse::F64(filter.clone())
-                        }
-                    }
+        let facet_filter_sparse = set_facet_filter_sparse(shard_ref, &facet_filter);
 
-                    FacetFilter::String16 { field, filter } => {
-                        if let Some(idx) = shard_ref.facets_map.get(field) {
-                            let facet = &shard_ref.facets[*idx];
-                            if shard_ref.facets[*idx].field_type == FieldType::String16 {
-                                let mut string_id_vec = Vec::new();
-                                for value in filter.iter() {
-                                    let key = [value.clone()];
-                                    if let Some(facet_value_id) = facet.values.get_index_of(&key[0])
-                                    {
-                                        string_id_vec.push(facet_value_id as u16);
-                                    }
-                                }
-                                facet_filter_sparse[*idx] = FilterSparse::String16(string_id_vec);
-                            }
-                        }
-                    }
-
-                    FacetFilter::StringSet16 { field, filter } => {
-                        if let Some(idx) = shard_ref.facets_map.get(field) {
-                            let facet = &shard_ref.facets[*idx];
-                            if shard_ref.facets[*idx].field_type == FieldType::StringSet16 {
-                                let mut string_id_vec = Vec::new();
-                                for value in filter.iter() {
-                                    let key = [value.clone()];
-                                    if let Some(facet_value_id) =
-                                        facet.values.get_index_of(&key.join("_"))
-                                    {
-                                        string_id_vec.push(facet_value_id as u16);
-                                    }
-                                    if let Some(facet_value_ids) = shard_ref
-                                        .string_set_to_single_term_id_vec[*idx]
-                                        .get(&value.clone())
-                                    {
-                                        for code in facet_value_ids.iter() {
-                                            string_id_vec.push(*code as u16);
-                                        }
-                                    }
-                                }
-                                facet_filter_sparse[*idx] = FilterSparse::String16(string_id_vec);
-                            }
-                        }
-                    }
-
-                    FacetFilter::String32 { field, filter } => {
-                        if let Some(idx) = shard_ref.facets_map.get(field) {
-                            let facet = &shard_ref.facets[*idx];
-
-                            if shard_ref.facets[*idx].field_type == FieldType::String32 {
-                                let mut string_id_vec = Vec::new();
-                                for value in filter.iter() {
-                                    let key = [value.clone()];
-                                    if let Some(facet_value_id) = facet.values.get_index_of(&key[0])
-                                    {
-                                        string_id_vec.push(facet_value_id as u32);
-                                    }
-                                }
-                                facet_filter_sparse[*idx] = FilterSparse::String32(string_id_vec);
-                            }
-                        }
-                    }
-
-                    FacetFilter::StringSet32 { field, filter } => {
-                        if let Some(idx) = shard_ref.facets_map.get(field) {
-                            let facet = &shard_ref.facets[*idx];
-                            if shard_ref.facets[*idx].field_type == FieldType::StringSet32 {
-                                let mut string_id_vec = Vec::new();
-                                for value in filter.iter() {
-                                    let key = [value.clone()];
-                                    if let Some(facet_value_id) =
-                                        facet.values.get_index_of(&key.join("_"))
-                                    {
-                                        string_id_vec.push(facet_value_id as u32);
-                                    }
-                                    if let Some(facet_value_ids) = shard_ref
-                                        .string_set_to_single_term_id_vec[*idx]
-                                        .get(&value.clone())
-                                    {
-                                        for code in facet_value_ids.iter() {
-                                            string_id_vec.push(*code);
-                                        }
-                                    }
-                                }
-                                facet_filter_sparse[*idx] = FilterSparse::String32(string_id_vec);
-                            }
-                        }
-                    }
-
-                    FacetFilter::Point { field, filter } => {
-                        if let Some(idx) = shard_ref.facets_map.get(field)
-                            && shard_ref.facets[*idx].field_type == FieldType::Point
-                        {
-                            facet_filter_sparse[*idx] = FilterSparse::Point(
-                                filter.0.clone(),
-                                filter.1.clone(),
-                                filter.2.clone(),
-                                point_distance_to_morton_range(&filter.0, filter.1.end, &filter.2),
-                            );
-                        }
-                    }
-                }
-            }
-        }
-
-        let mut is_range_facet = false;
-        if !query_facets.is_empty() {
-            search_result.query_facets = vec![ResultFacet::default(); shard_ref.facets.len()];
-            for query_facet in query_facets.iter() {
-                match &query_facet {
-                    QueryFacet::U8 {
-                        field,
-                        range_type,
-                        ranges,
-                    } => {
-                        if let Some(idx) = shard_ref.facets_map.get(field)
-                            && shard_ref.facets[*idx].field_type == FieldType::U8
-                        {
-                            is_range_facet = true;
-                            search_result.query_facets[*idx] = ResultFacet {
-                                field: field.clone(),
-                                length: u16::MAX as u32,
-                                ranges: Ranges::U8(range_type.clone(), ranges.clone()),
-                                ..Default::default()
-                            };
-                        }
-                    }
-                    QueryFacet::U16 {
-                        field,
-                        range_type,
-                        ranges,
-                    } => {
-                        if let Some(idx) = shard_ref.facets_map.get(field)
-                            && shard_ref.facets[*idx].field_type == FieldType::U16
-                        {
-                            is_range_facet = true;
-                            search_result.query_facets[*idx] = ResultFacet {
-                                field: field.clone(),
-                                length: u16::MAX as u32,
-                                ranges: Ranges::U16(range_type.clone(), ranges.clone()),
-                                ..Default::default()
-                            };
-                        }
-                    }
-                    QueryFacet::U32 {
-                        field,
-                        range_type,
-                        ranges,
-                    } => {
-                        if let Some(idx) = shard_ref.facets_map.get(field)
-                            && shard_ref.facets[*idx].field_type == FieldType::U32
-                        {
-                            is_range_facet = true;
-                            search_result.query_facets[*idx] = ResultFacet {
-                                field: field.clone(),
-                                length: u16::MAX as u32,
-                                ranges: Ranges::U32(range_type.clone(), ranges.clone()),
-                                ..Default::default()
-                            };
-                        }
-                    }
-                    QueryFacet::U64 {
-                        field,
-                        range_type,
-                        ranges,
-                    } => {
-                        if let Some(idx) = shard_ref.facets_map.get(field)
-                            && shard_ref.facets[*idx].field_type == FieldType::U64
-                        {
-                            is_range_facet = true;
-                            search_result.query_facets[*idx] = ResultFacet {
-                                field: field.clone(),
-                                length: u16::MAX as u32,
-                                ranges: Ranges::U64(range_type.clone(), ranges.clone()),
-                                ..Default::default()
-                            };
-                        }
-                    }
-                    QueryFacet::I8 {
-                        field,
-                        range_type,
-                        ranges,
-                    } => {
-                        if let Some(idx) = shard_ref.facets_map.get(field)
-                            && shard_ref.facets[*idx].field_type == FieldType::I8
-                        {
-                            is_range_facet = true;
-                            search_result.query_facets[*idx] = ResultFacet {
-                                field: field.clone(),
-                                length: u16::MAX as u32,
-                                ranges: Ranges::I8(range_type.clone(), ranges.clone()),
-                                ..Default::default()
-                            };
-                        }
-                    }
-                    QueryFacet::I16 {
-                        field,
-                        range_type,
-                        ranges,
-                    } => {
-                        if let Some(idx) = shard_ref.facets_map.get(field)
-                            && shard_ref.facets[*idx].field_type == FieldType::I16
-                        {
-                            is_range_facet = true;
-                            search_result.query_facets[*idx] = ResultFacet {
-                                field: field.clone(),
-                                length: u16::MAX as u32,
-                                ranges: Ranges::I16(range_type.clone(), ranges.clone()),
-                                ..Default::default()
-                            };
-                        }
-                    }
-                    QueryFacet::I32 {
-                        field,
-                        range_type,
-                        ranges,
-                    } => {
-                        if let Some(idx) = shard_ref.facets_map.get(field)
-                            && shard_ref.facets[*idx].field_type == FieldType::I32
-                        {
-                            is_range_facet = true;
-                            search_result.query_facets[*idx] = ResultFacet {
-                                field: field.clone(),
-                                length: u16::MAX as u32,
-                                ranges: Ranges::I32(range_type.clone(), ranges.clone()),
-                                ..Default::default()
-                            };
-                        }
-                    }
-                    QueryFacet::I64 {
-                        field,
-                        range_type,
-                        ranges,
-                    } => {
-                        if let Some(idx) = shard_ref.facets_map.get(field)
-                            && shard_ref.facets[*idx].field_type == FieldType::I64
-                        {
-                            is_range_facet = true;
-                            search_result.query_facets[*idx] = ResultFacet {
-                                field: field.clone(),
-                                length: u16::MAX as u32,
-                                ranges: Ranges::I64(range_type.clone(), ranges.clone()),
-                                ..Default::default()
-                            };
-                        }
-                    }
-                    QueryFacet::Timestamp {
-                        field,
-                        range_type,
-                        ranges,
-                    } => {
-                        if let Some(idx) = shard_ref.facets_map.get(field)
-                            && shard_ref.facets[*idx].field_type == FieldType::Timestamp
-                        {
-                            is_range_facet = true;
-                            search_result.query_facets[*idx] = ResultFacet {
-                                field: field.clone(),
-                                length: u16::MAX as u32,
-                                ranges: Ranges::Timestamp(range_type.clone(), ranges.clone()),
-                                ..Default::default()
-                            };
-                        }
-                    }
-                    QueryFacet::F32 {
-                        field,
-                        range_type,
-                        ranges,
-                    } => {
-                        if let Some(idx) = shard_ref.facets_map.get(field)
-                            && shard_ref.facets[*idx].field_type == FieldType::F32
-                        {
-                            is_range_facet = true;
-                            search_result.query_facets[*idx] = ResultFacet {
-                                field: field.clone(),
-                                length: u16::MAX as u32,
-                                ranges: Ranges::F32(range_type.clone(), ranges.clone()),
-                                ..Default::default()
-                            };
-                        }
-                    }
-                    QueryFacet::F64 {
-                        field,
-                        range_type,
-                        ranges,
-                    } => {
-                        if let Some(idx) = shard_ref.facets_map.get(field)
-                            && shard_ref.facets[*idx].field_type == FieldType::F64
-                        {
-                            is_range_facet = true;
-                            search_result.query_facets[*idx] = ResultFacet {
-                                field: field.clone(),
-                                length: u16::MAX as u32,
-                                ranges: Ranges::F64(range_type.clone(), ranges.clone()),
-                                ..Default::default()
-                            };
-                        }
-                    }
-                    QueryFacet::String16 {
-                        field,
-                        prefix,
-                        length,
-                    } => {
-                        if let Some(idx) = shard_ref.facets_map.get(field)
-                            && shard_ref.facets[*idx].field_type == FieldType::String16
-                        {
-                            search_result.query_facets[*idx] = ResultFacet {
-                                field: field.clone(),
-                                prefix: prefix.clone(),
-                                length: *length as u32,
-                                ..Default::default()
-                            }
-                        }
-                    }
-                    QueryFacet::StringSet16 {
-                        field,
-                        prefix,
-                        length,
-                    } => {
-                        if let Some(idx) = shard_ref.facets_map.get(field)
-                            && shard_ref.facets[*idx].field_type == FieldType::StringSet16
-                        {
-                            search_result.query_facets[*idx] = ResultFacet {
-                                field: field.clone(),
-                                prefix: prefix.clone(),
-                                length: *length as u32,
-                                ..Default::default()
-                            }
-                        }
-                    }
-
-                    QueryFacet::String32 {
-                        field,
-                        prefix,
-                        length,
-                    } => {
-                        if let Some(idx) = shard_ref.facets_map.get(field)
-                            && shard_ref.facets[*idx].field_type == FieldType::String32
-                        {
-                            search_result.query_facets[*idx] = ResultFacet {
-                                field: field.clone(),
-                                prefix: prefix.clone(),
-                                length: *length,
-                                ..Default::default()
-                            }
-                        }
-                    }
-                    QueryFacet::StringSet32 {
-                        field,
-                        prefix,
-                        length,
-                    } => {
-                        if let Some(idx) = shard_ref.facets_map.get(field)
-                            && shard_ref.facets[*idx].field_type == FieldType::StringSet32
-                        {
-                            search_result.query_facets[*idx] = ResultFacet {
-                                field: field.clone(),
-                                prefix: prefix.clone(),
-                                length: *length,
-                                ..Default::default()
-                            }
-                        }
-                    }
-
-                    QueryFacet::Point {
-                        field,
-                        range_type,
-                        ranges,
-                        base,
-                        unit,
-                    } => {
-                        if let Some(idx) = shard_ref.facets_map.get(field)
-                            && shard_ref.facets[*idx].field_type == FieldType::Point
-                        {
-                            is_range_facet = true;
-                            search_result.query_facets[*idx] = ResultFacet {
-                                field: field.clone(),
-                                length: u16::MAX as u32,
-                                ranges: Ranges::Point(
-                                    range_type.clone(),
-                                    ranges.clone(),
-                                    base.clone(),
-                                    unit.clone(),
-                                ),
-                                ..Default::default()
-                            };
-                        }
-                    }
-
-                    QueryFacet::None => {}
-                };
-            }
-        }
+        let is_range_facet = set_query_facets(shard_ref, &mut search_result, &query_facets);
 
         let result_count_arc = Arc::new(AtomicUsize::new(0));
         let result_count_uncommitted_arc = Arc::new(AtomicUsize::new(0));
@@ -3027,19 +3513,19 @@ impl SearchLexicalShard for ShardArc {
             let mut non_unique_terms: Vec<NonUniqueTermObject> = Vec::new();
             let mut nonunique_terms_count = 0u32;
             tokenizer(
-                &shard_ref,
+                shard_ref,
                 &query_string,
                 &mut unique_terms,
                 &mut non_unique_terms,
-                shard_ref.meta.tokenizer,
-                shard_ref.segment_number_mask1,
+                shard_ref.index_config.tokenizer,
+                shard_ref.segment_number_mask,
                 &mut nonunique_terms_count,
                 u16::MAX as u32,
                 MAX_POSITIONS_PER_TERM,
                 true,
                 (0, 0),
                 &mut query_type_mut,
-                shard_ref.meta.ngram_indexing,
+                shard_ref.index_config.ngram_indexing,
                 0,
                 1,
             )
@@ -3091,14 +3577,13 @@ impl SearchLexicalShard for ShardArc {
                         let max_list_score;
                         let blocks;
                         let blocks_len;
-                        let found_plo = if shard_ref.meta.access_type == AccessType::Mmap {
+                        let found_plo = if shard_ref.index_config.access_type == AccessType::Mmap {
                             let posting_list_object_index_option = decode_posting_list_object(
                                 &shard_ref.segments_index[key0 as usize],
-                                &shard_ref,
+                                shard_ref,
                                 key_hash,
                                 false,
                             );
-
                             if let Some(plo) = posting_list_object_index_option {
                                 posting_count = plo.posting_count;
                                 max_list_score = plo.max_list_score;
@@ -3132,7 +3617,6 @@ impl SearchLexicalShard for ShardArc {
                                 false
                             }
                         };
-
                         if found_plo {
                             let value_new = PostingListObjectQuery {
                                 posting_count,
@@ -3169,64 +3653,65 @@ impl SearchLexicalShard for ShardArc {
                                 let max_list_score;
                                 let blocks;
                                 let blocks_len;
-                                let found_plo = if shard_ref.meta.access_type == AccessType::Mmap {
-                                    let posting_list_object_index_option =
-                                        decode_posting_list_object(
-                                            &shard_ref.segments_index[key0 as usize],
-                                            &shard_ref,
-                                            key_hash,
-                                            true,
-                                        );
-                                    if let Some(plo) = posting_list_object_index_option {
-                                        posting_count = plo.posting_count;
-                                        posting_count_ngram_1 = plo.posting_count_ngram_1;
-                                        posting_count_ngram_2 = plo.posting_count_ngram_2;
-                                        posting_count_ngram_3 = plo.posting_count_ngram_3;
-                                        max_list_score = plo.max_list_score;
-                                        blocks = &DUMMY_VEC;
-                                        blocks_len = plo.blocks.len();
-                                        blocks_vec.push(plo.blocks);
-                                        true
+                                let found_plo =
+                                    if shard_ref.index_config.access_type == AccessType::Mmap {
+                                        let posting_list_object_index_option =
+                                            decode_posting_list_object(
+                                                &shard_ref.segments_index[key0 as usize],
+                                                shard_ref,
+                                                key_hash,
+                                                true,
+                                            );
+                                        if let Some(plo) = posting_list_object_index_option {
+                                            posting_count = plo.posting_count;
+                                            posting_count_ngram_1 = plo.posting_count_ngram_1;
+                                            posting_count_ngram_2 = plo.posting_count_ngram_2;
+                                            posting_count_ngram_3 = plo.posting_count_ngram_3;
+                                            max_list_score = plo.max_list_score;
+                                            blocks = &DUMMY_VEC;
+                                            blocks_len = plo.blocks.len();
+                                            blocks_vec.push(plo.blocks);
+                                            true
+                                        } else {
+                                            posting_count = 0;
+                                            posting_count_ngram_1 = 0;
+                                            posting_count_ngram_2 = 0;
+                                            posting_count_ngram_3 = 0;
+                                            max_list_score = 0.0;
+                                            blocks = &DUMMY_VEC;
+                                            blocks_len = 0;
+                                            false
+                                        }
                                     } else {
-                                        posting_count = 0;
-                                        posting_count_ngram_1 = 0;
-                                        posting_count_ngram_2 = 0;
-                                        posting_count_ngram_3 = 0;
-                                        max_list_score = 0.0;
-                                        blocks = &DUMMY_VEC;
-                                        blocks_len = 0;
-                                        false
-                                    }
-                                } else {
-                                    let posting_list_object_index_option = shard_ref.segments_index
-                                        [key0 as usize]
-                                        .segment
-                                        .get(&key_hash);
+                                        let posting_list_object_index_option =
+                                            shard_ref.segments_index[key0 as usize]
+                                                .segment
+                                                .get(&key_hash);
+                                        if let Some(plo) = posting_list_object_index_option {
+                                            posting_count = plo.posting_count;
+                                            posting_count_ngram_1 = plo.posting_count_ngram_1;
+                                            posting_count_ngram_2 = plo.posting_count_ngram_2;
+                                            posting_count_ngram_3 = plo.posting_count_ngram_3;
+                                            max_list_score = plo.max_list_score;
+                                            blocks_len = plo.blocks.len();
+                                            blocks = &plo.blocks;
+                                            true
+                                        } else {
+                                            posting_count = 0;
+                                            posting_count_ngram_1 = 0;
+                                            posting_count_ngram_2 = 0;
+                                            posting_count_ngram_3 = 0;
+                                            max_list_score = 0.0;
+                                            blocks = &DUMMY_VEC;
+                                            blocks_len = 0;
+                                            false
+                                        }
+                                    };
 
-                                    if let Some(plo) = posting_list_object_index_option {
-                                        posting_count = plo.posting_count;
-                                        posting_count_ngram_1 = plo.posting_count_ngram_1;
-                                        posting_count_ngram_2 = plo.posting_count_ngram_2;
-                                        posting_count_ngram_3 = plo.posting_count_ngram_3;
-                                        max_list_score = plo.max_list_score;
-                                        blocks_len = plo.blocks.len();
-                                        blocks = &plo.blocks;
-                                        true
-                                    } else {
-                                        posting_count = 0;
-                                        posting_count_ngram_1 = 0;
-                                        posting_count_ngram_2 = 0;
-                                        posting_count_ngram_3 = 0;
-                                        max_list_score = 0.0;
-                                        blocks = &DUMMY_VEC;
-                                        blocks_len = 0;
-                                        false
-                                    }
-                                };
                                 if found_plo {
                                     if result_type != ResultType::Count {
                                         if non_unique_term.ngram_type == NgramType::SingleTerm
-                                            || shard_ref.meta.lexical_similarity
+                                            || shard_ref.index_config.lexical_similarity
                                                 == LexicalSimilarity::Bm25fProximity
                                         {
                                             idf = (((shard_ref.indexed_doc_count as f32
@@ -3275,7 +3760,6 @@ impl SearchLexicalShard for ShardArc {
                                                 .ln();
                                         }
                                     }
-
                                     let value_new = PostingListObjectQuery {
                                         posting_count,
                                         max_list_score,
@@ -3290,6 +3774,7 @@ impl SearchLexicalShard for ShardArc {
                                         idf_ngram2,
                                         idf_ngram3,
                                         ngram_type: non_unique_term.ngram_type.clone(),
+                                        op: non_unique_term.op.clone(),
                                         ..Default::default()
                                     };
                                     term_index_unique = value_new.term_index_unique;
@@ -3363,11 +3848,9 @@ impl SearchLexicalShard for ShardArc {
                     result_object.query_terms.push(term.term.to_string());
                 }
             }
-
             not_query_list = not_query_list_map.into_values().collect();
             query_list = query_list_map.into_values().collect();
-
-            if shard_ref.meta.access_type == AccessType::Mmap {
+            if shard_ref.index_config.access_type == AccessType::Mmap {
                 for plo in query_list.iter_mut() {
                     plo.blocks = &blocks_vec[plo.blocks_index - 1]
                 }
@@ -3378,24 +3861,28 @@ impl SearchLexicalShard for ShardArc {
 
             let query_list_len = query_list.len();
             let non_unique_query_list_len = non_unique_query_list.len();
-
             let mut matching_blocks: i32 = 0;
             let query_term_count = non_unique_terms.len();
             if query_list_len == 0 {
                 if enable_empty_query && query_string.is_empty() {
                     search_iterator_shard(
-                        &shard_ref,
+                        shard_ref,
                         result_type,
                         include_uncommitted,
                         &result_count_arc,
                         &mut search_result,
                         offset + length,
                         &facet_filter_sparse,
+                        //query_facets,
+                        //result_sort.clone(),
                     )
                     .await;
                 }
             } else if query_list_len == 1 {
-                if !(shard_ref.uncommitted && include_uncommitted)
+                let phrase_query =
+                    query_type_mut == QueryType::Phrase && non_unique_query_list_len >= 2;
+                if !phrase_query
+                    && !(shard_ref.uncommitted && include_uncommitted)
                     && offset + length <= 1000
                     && not_query_list.is_empty()
                     && field_filter_set.is_empty()
@@ -3403,36 +3890,34 @@ impl SearchLexicalShard for ShardArc {
                     && facet_filter_sparse.is_empty()
                     && !is_range_facet
                     && result_sort_index.is_empty()
-                    && let Some(stopword_result_object) = shard_ref
+                    && let Some(frequentword_result_object) = shard_ref
                         .frequentword_results
                         .get(&non_unique_terms[0].term)
                 {
-                    result_object.query = stopword_result_object.query.clone();
+                    result_object.query = frequentword_result_object.query.clone();
                     result_object
                         .query_terms
-                        .clone_from(&stopword_result_object.query_terms);
-                    result_object.result_count = stopword_result_object.result_count;
-                    result_object.result_count_total = stopword_result_object.result_count_total;
+                        .clone_from(&frequentword_result_object.query_terms);
+                    result_object.count = frequentword_result_object.count;
+                    result_object.count_total = frequentword_result_object.count_total;
+
                     if result_type != ResultType::Count {
-                        result_object
-                            .results
-                            .clone_from(&stopword_result_object.results);
-                        if offset > 0 {
-                            result_object.results.drain(..offset);
-                        }
-                        if length < 1000 {
-                            result_object.results.truncate(length);
-                        }
+                        result_object.results.extend_from_slice(
+                            &frequentword_result_object.results
+                                [..(offset + length).min(frequentword_result_object.results.len())],
+                        );
                     }
+
                     if !search_result.query_facets.is_empty() && result_type != ResultType::Topk {
                         let mut facets: AHashMap<String, Facet> = AHashMap::new();
                         for facet in search_result.query_facets.iter() {
                             if facet.length == 0
-                                || stopword_result_object.facets[&facet.field].is_empty()
+                                || frequentword_result_object.facets[&facet.field].is_empty()
                             {
                                 continue;
                             }
-                            let v = stopword_result_object.facets[&facet.field]
+
+                            let v = frequentword_result_object.facets[&facet.field]
                                 .iter()
                                 .sorted_unstable_by(|a, b| b.1.cmp(&a.1))
                                 .map(|(a, c)| (a.clone(), *c))
@@ -3441,6 +3926,7 @@ impl SearchLexicalShard for ShardArc {
                                 })
                                 .take(facet.length.max(facet_cap) as usize)
                                 .collect::<Vec<_>>();
+
                             if !v.is_empty() {
                                 facets.insert(facet.field.clone(), v);
                             }
@@ -3452,10 +3938,11 @@ impl SearchLexicalShard for ShardArc {
                 }
 
                 single_blockid(
-                    &shard_ref,
+                    shard_ref,
                     &mut non_unique_query_list,
                     &mut query_list,
                     &mut not_query_list,
+                    phrase_query,
                     &result_count_arc,
                     &mut search_result,
                     offset + length,
@@ -3468,67 +3955,222 @@ impl SearchLexicalShard for ShardArc {
             } else if query_type_mut == QueryType::Union {
                 search_result.skip_facet_count = true;
                 if result_type == ResultType::Count && query_list_len != 2 {
-                    union_blockid(
-                        &shard_ref,
-                        &mut non_unique_query_list,
-                        &mut query_list,
-                        &mut not_query_list,
-                        &result_count_arc,
-                        &mut search_result,
-                        offset + length,
-                        &result_type,
-                        &field_filter_set,
-                        &facet_filter_sparse,
-                    )
-                    .await;
+                    let required_terms = query_list
+                        .iter()
+                        .filter(|plo| plo.op == QueryType::Intersection)
+                        .count();
+                    if required_terms == 0 {
+                        union_blockid(
+                            shard_ref,
+                            &mut non_unique_query_list,
+                            &mut query_list,
+                            &mut not_query_list,
+                            &result_count_arc,
+                            &mut search_result,
+                            offset + length,
+                            &result_type,
+                            &field_filter_set,
+                            &facet_filter_sparse,
+                            0,
+                        )
+                        .await;
+                    } else {
+                        let mut query_list_required_terms = query_list
+                            .into_iter()
+                            .filter(|plo| plo.op == QueryType::Intersection)
+                            .collect::<Vec<_>>();
+                        if query_list_required_terms.len() == 1
+                            && field_filter_set.is_empty()
+                            && facet_filter_sparse.is_empty()
+                            && shard_ref.delete_hashset.is_empty()
+                        {
+                            result_count_arc.fetch_add(
+                                query_list_required_terms[0].posting_count as usize,
+                                Ordering::Relaxed,
+                            );
+                        } else if query_list_required_terms.len() == 1 {
+                            single_blockid(
+                                shard_ref,
+                                &mut non_unique_query_list,
+                                &mut query_list_required_terms,
+                                &mut not_query_list,
+                                false,
+                                &result_count_arc,
+                                &mut search_result,
+                                offset + length,
+                                &ResultType::Count,
+                                &field_filter_set,
+                                &facet_filter_sparse,
+                                &mut matching_blocks,
+                            )
+                            .await;
+                        } else {
+                            intersection_blockid(
+                                shard_ref,
+                                &mut non_unique_query_list,
+                                &mut query_list_required_terms,
+                                &mut not_query_list,
+                                &result_count_arc,
+                                &mut search_result,
+                                offset + length,
+                                &ResultType::Count,
+                                &field_filter_set,
+                                &facet_filter_sparse,
+                                &mut matching_blocks,
+                                false,
+                                query_term_count,
+                            )
+                            .await;
+                        }
+                    }
                 } else if SPEEDUP_FLAG
                     && query_list_len == 2
                     && search_result.query_facets.is_empty()
                     && facet_filter_sparse.is_empty()
                     && search_result.topk_candidates.result_sort.is_empty()
+                    && shard_ref.delete_hashset.is_empty()
                 {
-                    union_docid_2(
-                        &shard_ref,
-                        &mut non_unique_query_list,
-                        &mut query_list,
-                        &mut not_query_list,
-                        &result_count_arc,
-                        &mut search_result,
-                        offset + length,
-                        &result_type,
-                        &field_filter_set,
-                        &facet_filter_sparse,
-                        &mut matching_blocks,
-                        query_term_count,
-                    )
-                    .await;
+                    if result_type == ResultType::Count
+                        && query_list
+                            .iter()
+                            .filter(|plo| plo.op == QueryType::Intersection)
+                            .count()
+                            == 1
+                    {
+                        let query_list_required_terms = query_list
+                            .into_iter()
+                            .filter(|plo| plo.op == QueryType::Intersection)
+                            .collect::<Vec<_>>();
+                        result_count_arc.fetch_add(
+                            query_list_required_terms[0].posting_count as usize,
+                            Ordering::Relaxed,
+                        );
+                    } else {
+                        union_docid_2(
+                            shard_ref,
+                            &mut non_unique_query_list,
+                            &mut query_list,
+                            &mut not_query_list,
+                            &result_count_arc,
+                            &mut search_result,
+                            offset + length,
+                            &result_type,
+                            &field_filter_set,
+                            &facet_filter_sparse,
+                            &mut matching_blocks,
+                            query_term_count,
+                        )
+                        .await;
+                    }
                 } else if SPEEDUP_FLAG
                     && search_result.topk_candidates.result_sort.is_empty()
                     && query_list_len <= 10
                 {
-                    union_docid_3(
-                        &shard_ref,
-                        &mut non_unique_query_list,
-                        &mut Vec::from([QueueObject {
-                            query_list: query_list.clone(),
-                            query_index: 0,
-                            max_score: f32::MAX,
-                        }]),
-                        &mut not_query_list,
-                        &result_count_arc,
-                        &mut search_result,
-                        offset + length,
-                        &result_type,
-                        &field_filter_set,
-                        &facet_filter_sparse,
-                        &mut matching_blocks,
-                        0,
-                        query_term_count,
-                    )
-                    .await;
+                    let required_terms = query_list
+                        .iter()
+                        .filter(|plo| plo.op == QueryType::Intersection)
+                        .count();
+                    let mut query_queue = Vec::from([QueueObject {
+                        query_list: query_list.clone(),
+                        query_index: 0,
+                        max_score: f32::MAX,
+                    }]);
+                    if required_terms == 0 {
+                        union_docid_3(
+                            shard_ref,
+                            &mut non_unique_query_list,
+                            &mut query_queue,
+                            &mut not_query_list,
+                            &result_count_arc,
+                            &mut search_result,
+                            offset + length,
+                            &result_type,
+                            &field_filter_set,
+                            &facet_filter_sparse,
+                            &mut matching_blocks,
+                            0,
+                            query_term_count,
+                            0,
+                            required_terms,
+                        )
+                        .await;
+                    } else {
+                        if result_type != ResultType::Count {
+                            union_docid_3(
+                                shard_ref,
+                                &mut non_unique_query_list,
+                                &mut query_queue,
+                                &mut not_query_list,
+                                &result_count_arc,
+                                &mut search_result,
+                                offset + length,
+                                &ResultType::Topk,
+                                &field_filter_set,
+                                &facet_filter_sparse,
+                                &mut matching_blocks,
+                                0,
+                                query_term_count,
+                                0,
+                                required_terms,
+                            )
+                            .await;
+                        }
+
+                        if result_type != ResultType::Topk {
+                            result_count_arc.store(0, Ordering::Relaxed);
+                            let mut query_list_required_terms = query_list
+                                .into_iter()
+                                .filter(|plo| plo.op == QueryType::Intersection)
+                                .collect::<Vec<_>>();
+                            if query_list_required_terms.len() == 1 {
+                                if field_filter_set.is_empty()
+                                    && facet_filter_sparse.is_empty()
+                                    && shard_ref.delete_hashset.is_empty()
+                                {
+                                    result_count_arc.fetch_add(
+                                        query_list_required_terms[0].posting_count as usize,
+                                        Ordering::Relaxed,
+                                    );
+                                } else {
+                                    single_blockid(
+                                        shard_ref,
+                                        &mut non_unique_query_list,
+                                        &mut query_list_required_terms,
+                                        &mut not_query_list,
+                                        false,
+                                        &result_count_arc,
+                                        &mut search_result,
+                                        offset + length,
+                                        &ResultType::Count,
+                                        &field_filter_set,
+                                        &facet_filter_sparse,
+                                        &mut matching_blocks,
+                                    )
+                                    .await;
+                                }
+                            } else {
+                                intersection_blockid(
+                                    shard_ref,
+                                    &mut non_unique_query_list,
+                                    &mut query_list_required_terms,
+                                    &mut not_query_list,
+                                    &result_count_arc,
+                                    &mut search_result,
+                                    offset + length,
+                                    &ResultType::Count,
+                                    &field_filter_set,
+                                    &facet_filter_sparse,
+                                    &mut matching_blocks,
+                                    false,
+                                    query_term_count,
+                                )
+                                .await;
+                            }
+                        }
+                    }
                 } else {
                     union_blockid(
-                        &shard_ref,
+                        shard_ref,
                         &mut non_unique_query_list,
                         &mut query_list,
                         &mut not_query_list,
@@ -3538,12 +4180,13 @@ impl SearchLexicalShard for ShardArc {
                         &result_type,
                         &field_filter_set,
                         &facet_filter_sparse,
+                        0,
                     )
                     .await;
                 }
             } else {
                 intersection_blockid(
-                    &shard_ref,
+                    shard_ref,
                     &mut non_unique_query_list,
                     &mut query_list,
                     &mut not_query_list,
@@ -3569,7 +4212,7 @@ impl SearchLexicalShard for ShardArc {
             break;
         }
 
-        result_object.result_count = search_result.topk_candidates.current_heap_size;
+        result_object.count = search_result.topk_candidates.current_heap_size;
 
         if search_result.topk_candidates.current_heap_size > offset {
             result_object.results = mem::take(&mut search_result.topk_candidates._elements);
@@ -3579,198 +4222,215 @@ impl SearchLexicalShard for ShardArc {
                     .results
                     .truncate(search_result.topk_candidates.current_heap_size);
             }
-            if result_sort.is_empty() {
-                if query_string.is_empty() {
-                    result_object
-                        .results
-                        .sort_by_key(|b| cmp::Reverse(b.doc_id));
-                } else {
-                    result_object
-                        .results
-                        .sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap());
-                }
-            } else {
-                result_object
-                    .results
-                    .sort_by(|a, b| search_result.topk_candidates.result_ordering_shard(*b, *a));
-            }
-
-            if offset > 0 {
-                result_object.results.drain(..offset);
-            }
         }
 
-        result_object.result_count_total = result_count_uncommitted_arc.load(Ordering::Relaxed)
+        result_object.count_total = result_count_uncommitted_arc.load(Ordering::Relaxed)
             + result_count_arc.load(Ordering::Relaxed);
-
-        if !search_result.query_facets.is_empty() {
-            result_object.facets = if result_object.query_terms.is_empty() {
-                shard_ref
-                    .get_index_string_facets_shard(query_facets)
-                    .unwrap_or_default()
-            } else {
-                let mut facets: AHashMap<String, Facet> = AHashMap::new();
-                for (i, facet) in search_result.query_facets.iter_mut().enumerate() {
-                    if facet.length == 0 || facet.values.is_empty() {
-                        continue;
-                    }
-
-                    let v = if facet.ranges == Ranges::None {
-                        if shard_ref.facets[i].values.is_empty() {
-                            continue;
-                        }
-
-                        if shard_ref.facets[i].field_type == FieldType::StringSet16
-                            || shard_ref.facets[i].field_type == FieldType::StringSet32
-                        {
-                            let mut hash_map: AHashMap<String, usize> = AHashMap::new();
-                            for value in facet.values.iter() {
-                                let value2 = shard_ref.facets[i]
-                                    .values
-                                    .get_index(*value.0 as usize)
-                                    .unwrap();
-
-                                for term in value2.1.0.iter() {
-                                    *hash_map.entry(term.clone()).or_insert(0) += value.1;
-                                }
-                            }
-                            hash_map
-                                .iter()
-                                .sorted_unstable_by(|a, b| b.1.cmp(a.1))
-                                .map(|(a, c)| (a.clone(), *c))
-                                .filter(|(a, _c)| {
-                                    facet.prefix.is_empty() || a.starts_with(&facet.prefix)
-                                })
-                                .take(facet.length.max(facet_cap) as usize)
-                                .collect::<Vec<_>>()
-                        } else {
-                            facet
-                                .values
-                                .iter()
-                                .sorted_unstable_by(|a, b| b.1.cmp(a.1))
-                                .map(|(a, c)| {
-                                    (
-                                        shard_ref.facets[i]
-                                            .values
-                                            .get_index(*a as usize)
-                                            .unwrap()
-                                            .0
-                                            .clone(),
-                                        *c,
-                                    )
-                                })
-                                .filter(|(a, _c)| {
-                                    facet.prefix.is_empty() || a.starts_with(&facet.prefix)
-                                })
-                                .take(facet.length.max(facet_cap) as usize)
-                                .collect::<Vec<_>>()
-                        }
-                    } else {
-                        let range_type = match &facet.ranges {
-                            Ranges::U8(range_type, _ranges) => range_type.clone(),
-                            Ranges::U16(range_type, _ranges) => range_type.clone(),
-                            Ranges::U32(range_type, _ranges) => range_type.clone(),
-                            Ranges::U64(range_type, _ranges) => range_type.clone(),
-                            Ranges::I8(range_type, _ranges) => range_type.clone(),
-                            Ranges::I16(range_type, _ranges) => range_type.clone(),
-                            Ranges::I32(range_type, _ranges) => range_type.clone(),
-                            Ranges::I64(range_type, _ranges) => range_type.clone(),
-                            Ranges::Timestamp(range_type, _ranges) => range_type.clone(),
-                            Ranges::F32(range_type, _ranges) => range_type.clone(),
-                            Ranges::F64(range_type, _ranges) => range_type.clone(),
-                            Ranges::Point(range_type, _ranges, _base, _unit) => range_type.clone(),
-                            _ => RangeType::CountWithinRange,
-                        };
-
-                        match range_type {
-                            RangeType::CountAboveRange => {
-                                let mut sum = 0usize;
-                                for value in facet
-                                    .values
-                                    .iter_mut()
-                                    .sorted_unstable_by(|a, b| b.0.cmp(a.0))
-                                {
-                                    sum += *value.1;
-                                    *value.1 = sum;
-                                }
-                            }
-                            RangeType::CountBelowRange => {
-                                let mut sum = 0usize;
-                                for value in facet
-                                    .values
-                                    .iter_mut()
-                                    .sorted_unstable_by(|a, b| a.0.cmp(b.0))
-                                {
-                                    sum += *value.1;
-                                    *value.1 = sum;
-                                }
-                            }
-                            RangeType::CountWithinRange => {}
-                        }
-
-                        facet
-                            .values
-                            .iter()
-                            .sorted_unstable_by(|a, b| a.0.cmp(b.0))
-                            .map(|(a, c)| {
-                                (
-                                    match &facet.ranges {
-                                        Ranges::U8(_range_type, ranges) => {
-                                            ranges[*a as usize].0.clone()
-                                        }
-                                        Ranges::U16(_range_type, ranges) => {
-                                            ranges[*a as usize].0.clone()
-                                        }
-                                        Ranges::U32(_range_type, ranges) => {
-                                            ranges[*a as usize].0.clone()
-                                        }
-                                        Ranges::U64(_range_type, ranges) => {
-                                            ranges[*a as usize].0.clone()
-                                        }
-                                        Ranges::I8(_range_type, ranges) => {
-                                            ranges[*a as usize].0.clone()
-                                        }
-                                        Ranges::I16(_range_type, ranges) => {
-                                            ranges[*a as usize].0.clone()
-                                        }
-                                        Ranges::I32(_range_type, ranges) => {
-                                            ranges[*a as usize].0.clone()
-                                        }
-                                        Ranges::I64(_range_type, ranges) => {
-                                            ranges[*a as usize].0.clone()
-                                        }
-                                        Ranges::Timestamp(_range_type, ranges) => {
-                                            ranges[*a as usize].0.clone()
-                                        }
-                                        Ranges::F32(_range_type, ranges) => {
-                                            ranges[*a as usize].0.clone()
-                                        }
-                                        Ranges::F64(_range_type, ranges) => {
-                                            ranges[*a as usize].0.clone()
-                                        }
-                                        Ranges::Point(_range_type, ranges, _base, _unit) => {
-                                            ranges[*a as usize].0.clone()
-                                        }
-
-                                        _ => "".into(),
-                                    },
-                                    *c,
-                                )
-                            })
-                            .filter(|(a, _c)| {
-                                facet.prefix.is_empty() || a.starts_with(&facet.prefix)
-                            })
-                            .collect::<Vec<_>>()
-                    };
-
-                    if !v.is_empty() {
-                        facets.insert(facet.field.clone(), v);
-                    }
-                }
-                facets
-            };
-        }
+        get_query_facets(
+            shard_ref,
+            &mut search_result,
+            &query_string,
+            enable_empty_query,
+            query_facets,
+            &mut result_object,
+            facet_cap,
+        );
 
         result_object
     }
+}
+
+/// Search of one shard that is already read-locked by the caller, in the given search mode
+/// (lexical, vector, or both for hybrid). Shared by the Tokio path and the spin pool path.
+/// The first result is the lexical, the second the vector result of the shard.
+/// With `aggregate_results` the document ids are mapped to global document ids.
+#[allow(clippy::too_many_arguments)]
+async fn search_shard_locked(
+    shard: &Shard,
+    search_mode: &SearchMode,
+    query_string: String,
+    query_vector: Option<(Embedding, f32, f32, i16, i32)>,
+    query_type_default: QueryType,
+    enable_empty_query: bool,
+    length: usize,
+    result_type: ResultType,
+    include_uncommitted: bool,
+    field_filter: Vec<String>,
+    query_facets: Vec<QueryFacet>,
+    facet_filter: Vec<FacetFilter>,
+    result_sort: Vec<ResultSort>,
+    aggregate_results: bool,
+    shard_number: usize,
+) -> (Option<SearchResult>, Option<SearchResult>) {
+    let length = if shard.indexed_doc_count > 1000 {
+        let m = length as f64 / shard.shard_number as f64;
+        ((m + 3.3 * m.sqrt() + 1.0).ceil() as usize).min(length)
+    } else {
+        length
+    };
+
+    let shard_id = shard.index_config.id;
+    let remap = |result_object: &mut SearchResult| {
+        if aggregate_results {
+            for result in result_object.results.iter_mut() {
+                result.doc_id = (result.doc_id * shard_number) + shard_id as usize;
+            }
+        }
+    };
+
+    match search_mode {
+        SearchMode::Lexical => {
+            let mut rlo_lexical = shard
+                .search_lexical_shard_locked(
+                    query_string,
+                    query_type_default,
+                    enable_empty_query,
+                    0,
+                    length,
+                    result_type,
+                    include_uncommitted,
+                    field_filter,
+                    query_facets,
+                    facet_filter,
+                    result_sort,
+                )
+                .await;
+            remap(&mut rlo_lexical);
+            (Some(rlo_lexical), None)
+        }
+        SearchMode::Vector {
+            similarity_threshold,
+            ann_mode,
+        } => {
+            let mut rlo_vector = shard
+                .search_vector_shard_locked(
+                    query_string,
+                    query_vector,
+                    length,
+                    result_type,
+                    include_uncommitted,
+                    *similarity_threshold,
+                    ann_mode.clone(),
+                    field_filter,
+                    query_facets,
+                    facet_filter,
+                )
+                .await;
+            remap(&mut rlo_vector);
+            (None, Some(rlo_vector))
+        }
+        SearchMode::Hybrid {
+            similarity_threshold,
+            ann_mode,
+        } => {
+            let mut rlo_lexical = shard
+                .search_lexical_shard_locked(
+                    query_string.clone(),
+                    query_type_default,
+                    enable_empty_query,
+                    0,
+                    length,
+                    result_type.clone(),
+                    include_uncommitted,
+                    field_filter.clone(),
+                    query_facets.clone(),
+                    facet_filter.clone(),
+                    result_sort,
+                )
+                .await;
+            remap(&mut rlo_lexical);
+            let mut rlo_vector = shard
+                .search_vector_shard_locked(
+                    query_string,
+                    query_vector,
+                    length,
+                    result_type,
+                    include_uncommitted,
+                    *similarity_threshold,
+                    ann_mode.clone(),
+                    field_filter,
+                    query_facets,
+                    facet_filter,
+                )
+                .await;
+            remap(&mut rlo_vector);
+            (Some(rlo_lexical), Some(rlo_vector))
+        }
+    }
+}
+
+/// Fan-out of a query (lexical, vector or hybrid, depending on `search_mode`) over all shards on the
+/// global spin pool (`ParallelSearch::Adaptive`). Blocks the calling thread for the duration of the query.
+/// Read locks of all shards are taken with `try_read` on the calling thread and held for the whole query.
+/// Returns `None` if the query should use the Tokio path: a shard is write-locked, the pool is in
+/// cooldown or its queue is full, there are more shards than the pool can run in parallel, or
+/// uncommitted chunks still have to be embedded (which needs a write lock).
+#[allow(clippy::too_many_arguments)]
+fn search_shards_spin(
+    index: &Index,
+    search_mode: &SearchMode,
+    query_string: &str,
+    query_vector: &Option<(Embedding, f32, f32, i16, i32)>,
+    query_type_default: &QueryType,
+    enable_empty_query: bool,
+    length: usize,
+    result_type: &ResultType,
+    include_uncommitted: bool,
+    field_filter: &[String],
+    query_facets: &[QueryFacet],
+    facet_filter: &[FacetFilter],
+    result_sort: &[ResultSort],
+    aggregate_results: bool,
+    shard_number: usize,
+) -> Option<Vec<(Option<SearchResult>, Option<SearchResult>)>> {
+    let mut guards = Vec::with_capacity(index.shard_vec.len());
+    for shard in index.shard_vec.iter() {
+        guards.push(shard.try_read().ok()?);
+    }
+    if include_uncommitted
+        && !matches!(search_mode, SearchMode::Lexical)
+        && guards.iter().any(|shard| !shard.chunks_string.is_empty())
+    {
+        return None;
+    }
+    #[allow(clippy::type_complexity)]
+    let slots: Vec<std::sync::Mutex<Option<(Option<SearchResult>, Option<SearchResult>)>>> = (0
+        ..guards.len())
+        .map(|_| std::sync::Mutex::new(None))
+        .collect();
+
+    SPIN_GATE.run_adaptive(guards.len(), |i| {
+        let _enter = INDEX_RUNTIME.enter();
+        let shard_ref: &Shard = &guards[i];
+        let result = futures::executor::block_on(search_shard_locked(
+            shard_ref,
+            search_mode,
+            query_string.to_string(),
+            query_vector.clone(),
+            query_type_default.clone(),
+            enable_empty_query,
+            length,
+            result_type.clone(),
+            include_uncommitted,
+            field_filter.to_vec(),
+            query_facets.to_vec(),
+            facet_filter.to_vec(),
+            result_sort.to_vec(),
+            aggregate_results,
+            shard_number,
+        ));
+        *slots[i].lock().unwrap() = Some(result);
+        0
+    })?;
+
+    Some(
+        slots
+            .into_iter()
+            .map(|slot| {
+                slot.into_inner()
+                    .unwrap()
+                    .expect("every shard task has run")
+            })
+            .collect(),
+    )
 }

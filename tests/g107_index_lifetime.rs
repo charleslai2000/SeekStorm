@@ -1,11 +1,11 @@
 use seekstorm::commit::Commit;
 use seekstorm::index::{
     AccessType, Close, Clustering, Document, DocumentCompression, FileType, FrequentwordType,
-    IndexDocument, IndexMetaObject, LexicalSimilarity, NgramSet, QueryCompletion, StemmerType,
+    IndexConfig, IndexDocument, LexicalSimilarity, NgramSet, QueryCompletion, StemmerType,
     StopwordType, TokenizerType, create_index, open_index, wait_for_pending_indexing,
 };
 use seekstorm::iterator::GetIterator;
-use seekstorm::search::{QueryRewriting, QueryType, ResultType, Search, SearchMode};
+use seekstorm::search::{ResultType, Search, SearchMode};
 use seekstorm::vector::{Embedding, Inference, Precision, Quantization};
 use seekstorm::vector_similarity::{AnnMode, VectorSimilarity};
 use std::collections::HashMap;
@@ -45,9 +45,11 @@ impl Drop for TestRoot {
     }
 }
 
-fn meta() -> IndexMetaObject {
-    IndexMetaObject {
+fn meta() -> IndexConfig {
+    IndexConfig {
         id: 107,
+        segment_number_bits: 11,
+        parallel_search: Default::default(),
         name: "g107-index-lifetime".into(),
         lexical_similarity: LexicalSimilarity::Bm25f,
         tokenizer: TokenizerType::UnicodeAlphanumeric,
@@ -145,17 +147,11 @@ fn assert_no_kernel_references(index_path: &Path) {
 async fn created_and_opened_index_release_after_last_owner() {
     let test_root = TestRoot::new();
     let index_path = test_root.index_path();
-    let index = create_index(
-        &index_path,
-        meta(),
-        &schema(),
-        &Vec::new(),
-        11,
-        true,
-        Some(1),
-    )
-    .await
-    .expect("create index");
+    let index = create_index(&index_path, meta(), &schema(), &Vec::new())
+        .mute(true)
+        .force_shard_number(1)
+        .await
+        .expect("create index");
     index
         .index_document(document("g107 lifecycle regression"), FileType::None)
         .await;
@@ -210,7 +206,9 @@ async fn multi_shard_completion_and_vector_paths_survive_commit_and_reopen() {
     )
     .expect("decode completion and vector schema");
 
-    let index = create_index(&index_path, meta, &schema, &Vec::new(), 11, true, Some(2))
+    let index = create_index(&index_path, meta, &schema, &Vec::new())
+        .mute(true)
+        .force_shard_number(2)
         .await
         .expect("create two-shard index");
     let rows = [
@@ -269,27 +267,20 @@ async fn multi_shard_completion_and_vector_paths_survive_commit_and_reopen() {
     );
 
     let vector_results = reopened
-        .search(
-            String::new(),
-            Some(Embedding::F32(vec![1.0, 0.0])),
-            QueryType::Union,
-            SearchMode::Vector {
+        .search(seekstorm::search::SearchRequest {
+            query_string: &String::new(),
+            length: 10,
+            result_type: ResultType::TopkCount,
+            return_documents: None,
+            query_vector: Some(Embedding::F32(vec![1.0, 0.0]).into()),
+            search_mode: SearchMode::Vector {
                 similarity_threshold: None,
                 ann_mode: AnnMode::All,
             },
-            false,
-            0,
-            10,
-            ResultType::TopkCount,
-            false,
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            QueryRewriting::SearchOnly,
-        )
+            ..Default::default()
+        })
         .await;
-    assert_eq!(vector_results.result_count, 4);
+    assert_eq!(vector_results.count, 4);
     assert_eq!(vector_results.results.len(), 4);
     let text_by_doc_id: HashMap<_, _> = iterated
         .results
@@ -360,17 +351,11 @@ async fn multi_shard_completion_and_vector_paths_survive_commit_and_reopen() {
 async fn spawned_indexing_task_owns_root_until_work_finishes_then_releases_it() {
     let test_root = TestRoot::new();
     let index_path = test_root.index_path();
-    let index = create_index(
-        &index_path,
-        meta(),
-        &schema(),
-        &Vec::new(),
-        11,
-        true,
-        Some(1),
-    )
-    .await
-    .expect("create index");
+    let index = create_index(&index_path, meta(), &schema(), &Vec::new())
+        .mute(true)
+        .force_shard_number(1)
+        .await
+        .expect("create index");
 
     let large_text = "g107-lifecycle-token ".repeat(50_000);
     index
@@ -400,17 +385,11 @@ async fn spawned_indexing_task_owns_root_until_work_finishes_then_releases_it() 
 async fn cancelled_commit_releases_child_task_root_owners() {
     let test_root = TestRoot::new();
     let index_path = test_root.index_path();
-    let index = create_index(
-        &index_path,
-        meta(),
-        &schema(),
-        &Vec::new(),
-        11,
-        true,
-        Some(2),
-    )
-    .await
-    .expect("create two-shard index");
+    let index = create_index(&index_path, meta(), &schema(), &Vec::new())
+        .mute(true)
+        .force_shard_number(2)
+        .await
+        .expect("create two-shard index");
     for doc_id in 0..100_000 {
         index
             .index_document(
@@ -455,7 +434,9 @@ async fn cancelled_commit_releases_child_task_root_owners() {
 async fn checked_retirement_preserves_other_shard_and_reopens() {
     let root = TestRoot::new();
     let path = root.index_path();
-    let index = create_index(&path, meta(), &schema(), &Vec::new(), 11, true, Some(2))
+    let index = create_index(&path, meta(), &schema(), &Vec::new())
+        .mute(true)
+        .force_shard_number(2)
         .await
         .unwrap();
     for text in ["amber", "bronze", "silver", "gold"] {
@@ -491,4 +472,25 @@ async fn checked_retirement_preserves_other_shard_and_reopens() {
             assert_eq!(doc.unwrap(), expected);
         }
     }
+}
+
+#[tokio::test]
+async fn invalid_shard_config_returns_an_error_to_the_opener() {
+    let root = TestRoot::new();
+    let path = root.index_path();
+    let index = create_index(&path, meta(), &schema(), &[])
+        .mute(true)
+        .force_shard_number(1)
+        .await
+        .unwrap();
+    index
+        .index_document(document("metadata"), FileType::None)
+        .await;
+    wait_for_pending_indexing(&index).await;
+    index.close().await;
+    drop(index);
+    let config = path.join("shards/0/index.json");
+    fs::write(&config, b"{").unwrap();
+    assert!(matches!(open_index(&path).await, Err(e) if e.contains("invalid index.json")));
+    assert_eq!(fs::read(config).unwrap(), b"{");
 }
