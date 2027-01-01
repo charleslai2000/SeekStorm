@@ -836,7 +836,7 @@ impl Shard {
         self.index_posting(
             term,
             docid,
-            true,
+            Some(plo.p_docid),
             posting_count_ngram_1_compressed,
             posting_count_ngram_2_compressed,
             posting_count_ngram_3_compressed,
@@ -1111,7 +1111,9 @@ impl Shard {
                         plo0.pointer_pivot_p_docid = if pointer_pivot_p_docid_new == 0 {
                             pointer_pivot_p_docid_old
                         } else {
-                            pointer_pivot_p_docid_old + pointer_pivot_p_docid_new
+                            pointer_pivot_p_docid_old
+                                .checked_add(pointer_pivot_p_docid_new)
+                                .expect("posting pivot exceeds block")
                         };
 
                         plo0.size_compressed_positions_key = size_compressed_positions_key_new;
@@ -1191,7 +1193,9 @@ impl Shard {
                         plo0.pointer_pivot_p_docid = if pointer_pivot_p_docid_new == 0 {
                             pointer_pivot_p_docid
                         } else {
-                            pointer_pivot_p_docid + pointer_pivot_p_docid_new
+                            pointer_pivot_p_docid
+                                .checked_add(pointer_pivot_p_docid_new)
+                                .expect("posting pivot exceeds block")
                         };
                         plo0.size_compressed_positions_key = size_compressed_positions_key_new;
 

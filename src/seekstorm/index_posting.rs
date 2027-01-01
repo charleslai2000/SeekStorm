@@ -18,7 +18,7 @@ impl Shard {
         &mut self,
         term: TermObject,
         doc_id: usize,
-        restore: bool,
+        restored_ordinal: Option<usize>,
         posting_count_ngram_1_compressed: u8,
         posting_count_ngram_2_compressed: u8,
         posting_count_ngram_3_compressed: u8,
@@ -89,7 +89,7 @@ impl Shard {
             });
         let exists: bool = value.posting_count > 0;
 
-        if self.is_last_level_incomplete && !exists && !restore {
+        if self.is_last_level_incomplete && !exists && restored_ordinal.is_none() {
             if self.index_config.access_type == AccessType::Mmap {
                 let pointer = self.segments_index[term.key0 as usize]
                     .byte_array_blocks_pointer
@@ -109,6 +109,9 @@ impl Shard {
 
                 if key_index >= 0 {
                     let key_address = key_index as usize * self.key_head_size;
+                    value.committed_prefix = read_u16(byte_array_keys, key_address + 8)
+                        .checked_add(1)
+                        .expect("partial block must have room for another posting");
                     let compression_type_pointer =
                         read_u32(byte_array_keys, key_address + self.key_head_size - 4);
                     let rank_position_pointer_range =
@@ -181,6 +184,10 @@ impl Shard {
                 if let Some(plo) = posting_list_object_index_option {
                     let block = plo.blocks.last().unwrap();
                     if block.block_id as usize == self.level_index.len() - 1 {
+                        value.committed_prefix = block
+                            .posting_count
+                            .checked_add(1)
+                            .expect("partial block must have room for another posting");
                         let rank_position_pointer_range: u32 = block.compression_type_pointer
                             & 0b0011_1111_1111_1111_1111_1111_1111_1111;
 
@@ -191,9 +198,16 @@ impl Shard {
             }
         }
 
+        // The 16-bit pivot counts narrow pointers in the merged block. During
+        // replay the persisted prefix is appended after the pending suffix in
+        // memory, then relinked ahead of it. Count each run locally, but choose
+        // width by the final ordinal so posting 65,536 always uses three bytes.
+        let local = restored_ordinal.unwrap_or(value.posting_count);
+        let ordinal =
+            restored_ordinal.unwrap_or(value.committed_prefix as usize + value.posting_count);
         let mut posting_pointer_size =
-            if value.size_compressed_positions_key < 32_768 && value.posting_count < 65_535 {
-                value.pointer_pivot_p_docid = value.posting_count as u16 + 1;
+            if value.size_compressed_positions_key < 32_768 && ordinal < u16::MAX as usize {
+                value.pointer_pivot_p_docid = local as u16 + 1;
                 2u8
             } else {
                 3u8
@@ -584,7 +598,7 @@ impl Shard {
                     >= 32_768);
             if exceeded {
                 posting_pointer_size = 3;
-                value.pointer_pivot_p_docid = value.posting_count as u16;
+                value.pointer_pivot_p_docid = local as u16;
             }
 
             positions_meta_compressed_nonembedded_size + positions_compressed_pointer

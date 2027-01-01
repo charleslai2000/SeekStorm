@@ -624,6 +624,9 @@ pub(crate) struct PostingListObjectIndex {
 
 #[derive(Default, Debug, Deserialize, Serialize, Clone)]
 pub(crate) struct PostingListObject0 {
+    // Persisted postings of this term in the current partial block.
+    #[serde(skip)]
+    pub committed_prefix: u16,
     pub pointer_first: usize,
     pub pointer_last: usize,
     pub posting_count: usize,
@@ -5989,7 +5992,9 @@ impl IndexDocumentShard2 for ShardArc {
 
         shard_mut.indexed_doc_count = docid_local + 1;
 
-        let do_commit = shard_mut.block_id != docid_local >> 16;
+        // A hard commit may already have sealed this block. Do not append an empty level.
+        let block_id = docid_local >> 16;
+        let do_commit = shard_mut.block_id != block_id && shard_mut.uncommitted;
         if do_commit {
             if shard_mut.is_vector_indexing {
                 shard_mut.commit_vector_shard(root_index).await;
@@ -5997,9 +6002,8 @@ impl IndexDocumentShard2 for ShardArc {
             shard_mut
                 .commit_lexical_shard(docid_local, root_index)
                 .await;
-
-            shard_mut.block_id = docid_local >> 16;
         }
+        shard_mut.block_id = block_id;
 
         if shard_mut.is_vector_indexing {
             shard_mut
@@ -6378,7 +6382,7 @@ impl IndexDocumentShard2 for ShardArc {
         }
 
         for term in unique_terms {
-            shard_mut.index_posting(term.1, docid_local, false, 0, 0, 0);
+            shard_mut.index_posting(term.1, docid_local, None, 0, 0, 0);
         }
 
         match file {
